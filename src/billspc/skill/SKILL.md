@@ -95,6 +95,15 @@ A Google Cloud project's OAuth client of the "Desktop app" type works. While the
 
 `insync.Reader` reads only the (table, column) pairs it is given, enforced by SQLite's authorizer, and returns any secret-shaped value as `[refused: ...]`. It opens databases read only (mode=ro), which reads an unfolded WAL and changes neither the database nor the WAL.
 
+## A read only share with a bounded cache
+
+`billspc share <remote> <folder> --cache DIR --keep-free 10% --max-cache 20G --port 20490` shows one folder of a remote to this machine as an NFS share. `--print` shows the rclone command and starts nothing.
+
+- Ask the user for the two limits. Never invent either one.
+- Create the cache folder yourself, on the disk the user means. The command never creates it, so an unplugged disk stops the start.
+- The share has no password. Keep it on `127.0.0.1` (the command allows nothing else) and serve the narrowest folder that does the job.
+- The free space rule is a target checked once a minute, so do not promise that the disk never goes below it.
+
 ## What changed since a moment
 
 ```python

@@ -3,13 +3,15 @@ from __future__ import annotations
 
 import argparse
 import json
+import os
+import shlex
 import shutil
 import signal
 import sys
 from datetime import datetime
 from pathlib import Path
 
-from billspc import __version__, consent, filters, insync, rclone, scan
+from billspc import __version__, consent, filters, insync, rclone, scan, share
 
 SKILL_SRC = Path(__file__).parent / "skill" / "SKILL.md"
 
@@ -117,6 +119,24 @@ def cmd_stop(cfg, args) -> int:
     return 0
 
 
+def cmd_share(cfg, args) -> int:
+    """Start (or only print) the read only share of one folder. It becomes rclone, so whatever
+    keeps the process running keeps rclone itself running."""
+    r = cfg.remote(args.remote)
+    line = share.command(args.remote, args.folder, cache_dir=Path(args.cache).expanduser(),
+                         keep_free=args.keep_free, max_cache=args.max_cache, port=args.port)
+    argv = rclone.with_config([rclone.binary(), *line], config=r.config, password_command=r.password_command)
+    if args.print:
+        print(shlex.join(rclone.redacted(argv)))
+        return 0
+    if not os.path.isabs(argv[0]):
+        print("rclone is not installed", file=sys.stderr)
+        return 1
+    sys.stdout.flush()
+    os.execve(argv[0], argv, rclone.env(cfg.rclone_path))
+    return 1  # pragma: no cover - execve does not return
+
+
 def main(argv: list[str] | None = None) -> int:
     p = argparse.ArgumentParser(prog="billspc", description="rclone-backed Google Drive sync and backup, run safely.")
     p.add_argument("--config", default=None, help="config file (default $BILLSPC_CONFIG or ~/.config/billspc/config.toml)")
@@ -159,6 +179,16 @@ def main(argv: list[str] | None = None) -> int:
     s = sub.add_parser("account", help="check whose account a remote's token belongs to")
     s.add_argument("remote")
     s.set_defaults(fn=cmd_account)
+
+    s = sub.add_parser("share", help="show one folder of a remote to this machine, read only, with a bounded cache")
+    s.add_argument("remote")
+    s.add_argument("folder", help="a folder of the remote, never the whole remote")
+    s.add_argument("--cache", required=True, help="an existing folder for the cache, as a full path")
+    s.add_argument("--keep-free", required=True, help="the share of the cache's disk that stays free, such as 10%%")
+    s.add_argument("--max-cache", required=True, help="the cache's own limit: 20G, or a share of the disk such as 10%%")
+    s.add_argument("--port", type=int, required=True, help="the port on 127.0.0.1 that serves it")
+    s.add_argument("--print", action="store_true", help="print the rclone command and start nothing")
+    s.set_defaults(fn=cmd_share)
 
     s = sub.add_parser("stop", help="end a remote's running consent")
     s.add_argument("remote")
