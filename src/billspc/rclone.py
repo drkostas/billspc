@@ -16,6 +16,8 @@ What is allowed:
 
 Everything else is refused because it is not listed (`sync`, `bisync`, `move`, `delete`, `purge`,
 `rmdirs`, `cleanup`, `mount`, `serve`, `config show`, `config dump`, `config disconnect`, ...).
+The read only share of billspc.share is the one server billspc starts. It is not a line anybody
+types, so it is not in this list: that module builds it from checked values.
 
 Each command also carries only the flags listed for it in FLAGS. A refused-by-name list misses the
 next flag rclone adds, and some read commands write files through a flag (`check --combined <file>`
@@ -324,7 +326,15 @@ def argv(args: list[str], *, config: Path | None, password_command: str | None,
     """The whole command line: rclone, the checked arguments, and the encrypted config with the
     command that opens it. Refuses before returning anything."""
     check(args)
-    out = [rclone or binary(), *args]
+    return with_config([rclone or binary(), *args], config=config, password_command=password_command,
+                       config_password=config_password)
+
+
+def with_config(cmd: list[str], *, config: Path | None, password_command: str | None,
+                config_password: str | None = None) -> list[str]:
+    """`cmd` with the encrypted config and the command that opens it added. It checks nothing about
+    `cmd`: a line a caller chose goes through argv()."""
+    out = list(cmd)
     if config is not None:
         if not password_command and not config_password:
             raise Refused("an rclone config is always encrypted, so it needs a password command or a "

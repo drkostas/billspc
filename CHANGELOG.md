@@ -2,6 +2,7 @@
 
 ## Unreleased
 
+- `billspc share <remote> <folder>` shows one folder of a remote to this machine as a read only NFS share with a bounded cache. The cache keeps a share of its disk free, has a size limit of its own and holds what was read until one of the two needs the room. A missing limit or cache folder stops the start. The command line is written by billspc from checked values, and the allowlist for typed rclone lines still refuses `serve` and `mount`
 - `scan.observe` and `scan.counted_from_sight` count the age of an unsynced change from when a file was first seen without a checked copy, not from the time it carries. A file moved in or copied with its times kept no longer reads as old the moment it appears. The record of first sights is a plain dict the caller keeps between listings
 
 ## 0.2.0

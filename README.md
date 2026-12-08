@@ -42,6 +42,23 @@ billspc insync rules --out ~/.config/billspc/ignore.txt
 
 and set `ignore_file` for the folder.
 
+### A read only share with a bounded cache
+
+`billspc share` shows one folder of a remote to this machine as an NFS share, and keeps on disk what has been read, so reading it again downloads nothing. It is for a program that reads large files where they are, such as a media server.
+
+```bash
+mkdir -p ~/.cache/films
+billspc share gdrive Films --cache ~/.cache/films --keep-free 10% --max-cache 20G --port 20490
+```
+
+- `--keep-free` is the share of the cache's disk that stays free. `--max-cache` is the cache's own limit, a size or a share of the same disk. Both are required and neither has a default.
+- What was read stays until one of those two limits needs the room. rclone on its own drops a file an hour after its last use.
+- The free space rule is a target. rclone looks at it once a minute and cannot drop a file that is open.
+- The cache folder has to exist. A disk that is not plugged in stops the start instead of the cache landing somewhere else.
+- NFS asks for no password, so the share listens on `127.0.0.1` only, refuses every write and never serves a whole remote. Anything running on the machine, containers included, can read the folder while it is up.
+
+The command becomes rclone itself, so launchd or systemd can keep it running. `--print` shows the rclone command line and starts nothing. A container on the same machine can mount the share as an NFS volume, with NFS version 3, TCP and the port given for both `port` and `mountport`.
+
 ## Use it from Python
 
 `examples/catch_up.py` copies every file changed under a folder since a moment, upload only. It lists the files with `billspc.scan`, plans the copy with a dry run, refuses the plan if it does anything but copy the listed files, and then copies.
@@ -52,7 +69,7 @@ python examples/catch_up.py ~/Drive gdrive: 2026-01-31T12:00:00+00:00 \
   --password-command "/usr/bin/security find-generic-password -a billspc -s billspc-gdrive -w"
 ```
 
-The modules are `billspc.rclone`, `billspc.filters`, `billspc.consent`, `billspc.insync` and `billspc.scan`. Each docstring says what it guards against and why.
+The modules are `billspc.rclone`, `billspc.filters`, `billspc.consent`, `billspc.insync`, `billspc.scan` and `billspc.share`. Each docstring says what it guards against and why.
 
 ### The environment rclone runs with
 
