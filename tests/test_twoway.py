@@ -7,6 +7,7 @@ a near miss that is let through (a delete just under the limit, a filter change 
 from __future__ import annotations
 
 import json
+import re
 import os
 import shutil
 import tempfile
@@ -486,7 +487,10 @@ def age_lock(lock: Path, minutes: int) -> None:
     data = _lock_data(lock)
     for key in ("TimeRenewed", "TimeExpires"):
         if data.get(key):
-            t = datetime.fromisoformat(data[key].replace("Z", "+00:00")) - timedelta(minutes=minutes)
+            # rclone writes up to nine fractional digits (and drops trailing zeros), and before Python 3.11
+            # fromisoformat takes exactly three or six, so the fraction is made six digits long
+            text = re.sub(r"\.(\d+)", lambda m: "." + m.group(1)[:6].ljust(6, "0"), data[key].replace("Z", "+00:00"))
+            t = datetime.fromisoformat(text) - timedelta(minutes=minutes)
             data[key] = t.isoformat()
     lock.write_text(json.dumps(data))
 
