@@ -235,8 +235,9 @@ def synced(tmp_path):
 
 def test_synced_gone_lists_what_a_restart_may_delete(synced):
     root, db, secret = synced
-    g = ir.synced_gone(db, skip=lambda rel: "node_modules" in rel.split("/"))
-    assert g.root == root
+    seen = set()
+    g = ir.synced_gone(db, skip=lambda top, rel: seen.add(top) or "node_modules" in rel.split("/"))
+    assert g.root == root and seen == {root}
     assert [x.path for x in g.gone] == ["Archive/report.pdf", "Projects/site/old.css",
                                         f"[refused: {ir.secret_shaped(secret)}]"]
     assert g.gone_bytes == 5000 + 300 + 12

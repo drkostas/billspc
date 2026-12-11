@@ -277,7 +277,7 @@ def _placer(parent: dict, local: dict) -> Callable[[int], Optional[tuple]]:
 
 
 def synced_gone(path: Path, *, exists: Callable[[Path], bool] = os.path.lexists,
-                skip: Optional[Callable[[str], bool]] = None) -> SyncedGone:
+                skip: Optional[Callable[[Path, str], bool]] = None) -> SyncedGone:
     """The files an account's record holds as synced that are gone from this computer now.
 
     Insync keeps, for each item, a node in a tree (nodes), the local file it last saw (fs_items)
@@ -288,8 +288,9 @@ def synced_gone(path: Path, *, exists: Callable[[Path], bool] = os.path.lexists,
 
     A file is placed by walking its folders up to the account's own folder (ROOT_NODE, whose local
     name is the folder's full path). A file whose walk breaks is counted in `unplaced`. `skip` is
-    given each gone file's path relative to the root, as stored, and returns True to leave it out
-    (for example paths the caller keeps out of every sync); those are counted in `skipped`.
+    given the account's folder and each gone file's path relative to it, as stored, and returns True
+    to leave it out (for example paths the caller keeps out of that folder's sync); those are counted
+    in `skipped`.
 
     Names are read as stored only to look each file up on this computer. What is returned has each
     name through the guard, so a name shaped like a secret never leaves this function."""
@@ -313,7 +314,7 @@ def synced_gone(path: Path, *, exists: Callable[[Path], bool] = os.path.lexists,
         rel = "/".join(names)
         if exists(root / rel):
             continue
-        if skip is not None and skip(rel):
+        if skip is not None and skip(root, rel):
             out.skipped += 1
             continue
         size = local[n][2]
