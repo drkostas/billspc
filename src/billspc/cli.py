@@ -11,7 +11,7 @@ import sys
 from datetime import datetime
 from pathlib import Path
 
-from billspc import __version__, consent, filters, insync, rclone, scan, share
+from billspc import __version__, consent, filters, insync, rclone, scan, twoway, share
 
 SKILL_SRC = Path(__file__).parent / "skill" / "SKILL.md"
 
@@ -82,6 +82,24 @@ def cmd_insync(cfg, args) -> int:
     else:
         print("\n".join(lines))
     return 0
+
+
+def cmd_twoway(cfg, args) -> int:
+    """Plan, accept and run the guarded two-way sync of one folder. The answer is JSON."""
+    setup = cfg.twoway(args.folder)
+    if args.action == "status":
+        out = twoway.status(setup)
+    elif args.action == "plan":
+        out = twoway.plan(setup, resync=args.resync)
+    elif args.action == "accept":
+        if not args.plan_id:
+            print("accept needs --plan-id, the id of the plan a person said yes to", file=sys.stderr)
+            return 2
+        out = twoway.baseline(setup, args.plan_id)
+    else:
+        out = twoway.run(setup, dry_first=not args.no_dry_run)
+    print(json.dumps(out, indent=1, default=str))
+    return 0 if out.get("outcome", "done") in ("done",) else 1
 
 
 def cmd_consent(cfg, args) -> int:
@@ -171,6 +189,14 @@ def main(argv: list[str] | None = None) -> int:
     s.add_argument("--out", help="write the rules to this file")
     s.set_defaults(fn=cmd_insync, no_config=True)
 
+    s = sub.add_parser("twoway", help="sync one folder both ways, behind a dry run, a marker file and a delete limit")
+    s.add_argument("action", choices=("status", "plan", "accept", "run"))
+    s.add_argument("folder")
+    s.add_argument("--resync", action="store_true", help="plan: take a changed filter list in (a resync, which only copies)")
+    s.add_argument("--plan-id", help="accept: the id of the plan a person said yes to")
+    s.add_argument("--no-dry-run", action="store_true", help="run: skip the dry run that comes first")
+    s.set_defaults(fn=cmd_twoway)
+
     s = sub.add_parser("consent", help="run Google's consent for a remote and check whose token it gave")
     s.add_argument("remote")
     s.add_argument("--lifetime", type=float, default=consent.LIFETIME_S)
@@ -222,6 +248,9 @@ def main(argv: list[str] | None = None) -> int:
     except (rclone.Refused, insync.Refused) as e:
         print(f"refused: {e}", file=sys.stderr)
         return 1
+    except ValueError as e:
+        print(str(e), file=sys.stderr)
+        return 2
 
 
 if __name__ == "__main__":

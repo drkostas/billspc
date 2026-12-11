@@ -47,6 +47,10 @@ class FolderConf:
     ignore_file: Path | None = None
     include: tuple[str, ...] = ()
     never_paths: tuple[str, ...] = ()
+    #: the folder of the remote this folder syncs with both ways. Without it the folder never does
+    remote_path: str | None = None
+    max_delete: int = 10
+    keep_free: str = "10%"
 
 
 @dataclass
@@ -90,11 +94,24 @@ class Config:
         patterns = GlobRules.from_file(f.ignore_file) if f.ignore_file else GlobRules()
         return FilterSet(never=never, patterns=patterns, include=tuple(f.include), folder=key)
 
+    def twoway(self, key: str):
+        """One folder's two-way setup, or a ValueError naming what the config lacks."""
+        from billspc import twoway
+        f = self.folders[key]
+        if not f.remote or not f.remote_path:
+            raise ValueError(f"folder {key!r} needs `remote` and `remote_path` in the config to sync both ways")
+        r = self.remote(f.remote)
+        return twoway.Setup(
+            folder=twoway.Folder(key=key, local=f.path, remote=f"{f.remote}:{f.remote_path.strip('/')}",
+                                 filters=self.filters(key), max_delete=f.max_delete, keep_free=f.keep_free),
+            state_dir=self.state_dir, config=r.config, password_command=r.password_command)
+
     def apply(self) -> None:
         """Hand the rclone settings to the rclone module. A check's report goes in the state folder."""
         rclone.BINARY = self.rclone_binary or rclone.BINARY
         rclone.PATH = self.rclone_path
         rclone.REPORT_DIR = self.state_dir / "reports"
+        rclone.TWOWAY_DIR = self.state_dir / "twoway"
 
 
 def load(path: Path | None = None) -> Config:
@@ -125,5 +142,8 @@ def load(path: Path | None = None) -> Config:
         cfg.folders[key] = FolderConf(key=key, path=_p(f["path"]), remote=f.get("remote"),
                                       ignore_file=_p(f.get("ignore_file")),
                                       include=tuple(f.get("include") or ()),
-                                      never_paths=tuple(f.get("never") or ()))
+                                      never_paths=tuple(f.get("never") or ()),
+                                      remote_path=f.get("remote_path"),
+                                      max_delete=int(f.get("max_delete", 10)),
+                                      keep_free=str(f.get("keep_free", "10%")))
     return cfg

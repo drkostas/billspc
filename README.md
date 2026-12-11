@@ -4,7 +4,7 @@ billspc is a self-hosted cloud filesystem for a Mac, with Google Drive as the st
 
 It is the part of a Drive sync that has to be careful. rclone can empty a whole Drive with one wrong command, a consent page can give a token for the wrong account, and a desktop sync client keeps rules that nothing else reads. billspc is a Python package and a command line for those parts.
 
-- **An allowlist before every rclone command.** Reads, a copy of a listed set of files, and the consent's own config steps are allowed. `sync`, `bisync`, `move`, `delete`, `purge` and every flag not chosen for a command are refused before anything runs. The tests try every flag rclone lists on every command.
+- **An allowlist before every rclone command.** Reads, a copy of a listed set of files, and the consent's own config steps are allowed. `sync`, `move`, `delete`, `purge` and every flag not chosen for a command are refused before anything runs. `bisync` is allowed in one shape only, the guarded two-way run below. The tests try every flag rclone lists on every command.
 - **Filter files.** A built-in list of what never syncs (`.git`, `node_modules`, half-written files, Finder's `.DS_Store`, link files to Google documents), ignore patterns and included folders, written as rclone filter lines for `copy` and `bisync`. The tests hold real rclone to the Python matcher, file for file.
 - **A supervised Google consent.** `rclone config reconnect` runs under a supervisor that answers its questions, ends it after a lifetime, and checks whose account the new token belongs to. A token for another account is discarded at once.
 - **Leaving Insync.** It reads Insync's databases read only, prints their schema without a row, and writes each account's ignore rules to a file. A value shaped like a token is never returned.
@@ -58,6 +58,44 @@ billspc share gdrive Films --cache ~/.cache/films --keep-free 10% --max-cache 20
 - NFS asks for no password, so the share listens on `127.0.0.1` only, refuses every write and never serves a whole remote. Anything running on the machine, containers included, can read the folder while it is up.
 
 The command becomes rclone itself, so launchd or systemd can keep it running. `--print` shows the rclone command line and starts nothing. A container on the same machine can mount the share as an NFS volume, with NFS version 3, TCP and the port given for both `port` and `mountport`.
+
+### Syncing a folder both ways
+
+`billspc twoway` keeps one local folder and one folder of a remote the same, on rclone bisync. Each folder is its own bisync, with its own state, its own copy of the filters and its own folder of removed files, so a change to one folder never touches another. That matters because bisync stops whenever its filter list changes and asks for a `--resync`, and a resync only copies, so a file deleted on either side since the last run comes back.
+
+bisync is refused when typed freely, because one wrong two-way command can empty a Drive: a sync against a side that is empty or not plugged in reads as everything deleted. The command billspc builds is the only shape the allowlist accepts, and each safeguard is a flag the allowlist insists on.
+
+- A marker file (`.billspc-marker`) must be found on both sides (`--check-access`). A side that lost it stops the run.
+- Deletes stop above a share of the files (`--max-delete`, at most 50, ten by default). In bisync this is a percentage, not a count.
+- What a run removes from the local side is moved into a folder of its own (`--backup-dir1`) instead of being deleted. What it removes from the remote goes to the remote's trash (`--drive-use-trash=true`).
+- Renames are followed (`--track-renames`), so a rename is one move and not a delete and an upload.
+- A run that is interrupted recovers by itself (`--recover`, `--resilient`).
+- Google documents and shortcuts are left alone.
+- The filters are the same ones `billspc filters` writes: the built-in never-synced list, the folder's ignore file and its included folders.
+
+A folder's first run is a plan. Nothing moves until a person has seen it.
+
+```bash
+billspc twoway plan docs                 # a dry run: files and bytes each way, deletes, the free disk
+billspc twoway accept docs --plan-id <id>  # the first real run, for that plan only
+billspc twoway run docs                  # an ordinary run (a dry run first, then the real one)
+billspc twoway status docs
+```
+
+The plan says how many files and bytes would go up and come down, what would be deleted on each side, and whether what comes down fits the free disk with `keep_free` left over. A plan that does not fit is refused when accepted. A yes carries only to the plan it was given for, and only for a day. The marker is placed once, when the folder is first planned, and the local folder is never created, so a disk that is not plugged in stops that first run. A marker that is missing later stops the run and is not put back.
+
+A change to a folder's filters is never silent. `run` refuses with `filters_changed` and lists the lines added and removed. The way forward is `billspc twoway plan docs --resync`, whose numbers include what would come back, and the same explicit accept. The plan counts a renamed file as a copy and a delete, because rclone finds renames while it transfers.
+
+```toml
+[folders.docs]
+path = "~/Documents"
+remote = "gdrive"
+remote_path = "Documents"   # a folder of the remote, never its root
+max_delete = 10             # a share of the files, at most 50
+keep_free = "10%"           # a share of the disk that stays free
+```
+
+The same functions are in `billspc.twoway` (`status`, `plan`, `baseline`, `run`), and each answers with plain dictionaries.
 
 ## Use it from Python
 

@@ -1,0 +1,342 @@
+"""The guarded two-way sync, run by real rclone against a local stand-in remote.
+
+Each test makes a folder on this machine and a second folder that plays Drive (an rclone alias remote in
+an encrypted config), then asks for plans and runs through `billspc.twoway`. What a plan says is
+held to what the real run then did, and every safeguard is shown stopping the run it exists for, beside
+a near miss that is let through (a delete just under the limit, a filter change that adds nothing)."""
+from __future__ import annotations
+
+import os
+import shutil
+import tempfile
+from pathlib import Path
+
+import pytest
+
+from conftest import needs_rclone, raw
+from billspc import filters as filters_mod
+from billspc import rclone, twoway
+from billspc.rclone import Refused
+
+pytestmark = needs_rclone
+
+
+class Bench:
+    def __init__(self, tmp: Path, key: str = "docs"):
+        self.tmp = tmp
+        self.state = tmp / "state"
+        self.remote_dir = tmp / "remote"
+        self.remote_dir.mkdir(exist_ok=True)
+        if not (tmp / "pw").exists():
+            (tmp / "pw").write_text(os.urandom(12).hex())
+        self.pw = f"/bin/cat {tmp / 'pw'}"
+        self.conf = tmp / "c.conf"
+        if not self.conf.exists():
+            for a in (["config", "encryption", "set"],
+                      ["config", "create", "gd", "alias", f"remote={self.remote_dir}", "--non-interactive", "--no-output"]):
+                assert raw(*a, "--config", str(self.conf), "--password-command", self.pw).returncode == 0
+        self.local = tmp / f"local-{key}"
+        self.local.mkdir()
+        self.key = key
+        self.ignore: list[str] = []
+
+    def setup(self, **kw) -> twoway.Setup:
+        fs = filters_mod.FilterSet(patterns=filters_mod.GlobRules.from_lines(self.ignore) if self.ignore
+                                   else filters_mod.GlobRules(), folder=self.key)
+        folder = twoway.Folder(key=self.key, local=self.local, remote=f"gd:{self.key}", filters=fs, **kw)
+        return twoway.Setup(folder=folder, state_dir=self.state, config=self.conf, password_command=self.pw,
+                            timeout=120)
+
+    @property
+    def remote(self) -> Path:
+        return self.remote_dir / self.key
+
+    def put(self, where: Path, name: str, text: str) -> Path:
+        p = where / name
+        p.parent.mkdir(parents=True, exist_ok=True)
+        p.write_text(text)
+        return p
+
+
+@pytest.fixture
+def tmp_path():
+    """A short path: bisync names its listing files after both folders' full paths, and the one
+    pytest makes under /var/folders is long enough to pass the 255 characters a file name may have."""
+    d = Path(tempfile.mkdtemp(prefix="bp", dir="/tmp"))
+    yield d
+    shutil.rmtree(d, ignore_errors=True)
+
+
+@pytest.fixture
+def bench(tmp_path, monkeypatch):
+    monkeypatch.setattr(rclone, "TWOWAY_DIR", tmp_path / "state" / "twoway")
+    monkeypatch.setattr(rclone, "PATH", "/usr/bin:/bin")
+    return Bench(tmp_path)
+
+
+def files(root: Path) -> set[str]:
+    return {str(p.relative_to(root)) for p in root.rglob("*") if p.is_file()}
+
+
+def started(bench, n_local=12, n_remote=0):
+    """A folder with n_local files here and n_remote on the remote, planned and accepted."""
+    for i in range(n_local):
+        bench.put(bench.local, f"f{i:02}.txt", f"local {i}")
+    for i in range(n_remote):
+        bench.put(bench.remote, f"r{i:02}.txt", f"remote {i}")
+    s = bench.setup()
+    p = twoway.plan(s)
+    out = twoway.baseline(s, p["plan_id"])
+    assert out["outcome"] == "done", out
+    return s
+
+
+def test_a_first_plan_moves_nothing_and_counts_each_way(bench):
+    bench.put(bench.local, "a.txt", "12345")
+    bench.put(bench.local, "sub/b.txt", "1234567")
+    bench.put(bench.remote, "c.txt", "123")
+    s = bench.setup()
+    p = twoway.plan(s)
+    assert p["kind"] == "baseline"
+    # the marker is placed on both sides, and counts as one file going each way? no: it is on both already
+    assert files(bench.remote) == {"c.txt", rclone.MARKER}
+    assert files(bench.local) == {"a.txt", "sub/b.txt", rclone.MARKER}
+    assert p["up"]["files"] == 2 and p["up"]["bytes"] == 12
+    assert p["down"]["files"] == 1 and p["down"]["bytes"] == 3
+    assert sorted(p["up"]["sample"]) == ["a.txt", "sub/b.txt"] and p["down"]["sample"] == ["c.txt"]
+    assert p["delete_local"]["files"] == 0 and p["delete_remote"]["files"] == 0
+    assert p["fits"] is True and sorted(p["marker_placed"]) == ["local", "remote"]
+    assert twoway.status(s)["state"] == "planned"
+
+
+def test_the_real_run_does_what_the_plan_said(bench):
+    bench.put(bench.local, "a.txt", "12345")
+    bench.put(bench.remote, "c.txt", "123")
+    s = bench.setup()
+    p = twoway.plan(s)
+    out = twoway.baseline(s, p["plan_id"])
+    assert out["outcome"] == "done"
+    assert files(bench.local) == files(bench.remote) == {"a.txt", "c.txt", rclone.MARKER}
+    assert out["up"]["bytes"] == p["up"]["bytes"] and out["down"]["bytes"] == p["down"]["bytes"]
+    assert twoway.status(s)["state"] == "ready"
+
+
+def test_a_yes_carries_only_to_the_plan_it_was_given_to(bench):
+    bench.put(bench.local, "a.txt", "x")
+    s = bench.setup()
+    p = twoway.plan(s)
+    with pytest.raises(Refused, match="not 'wrong'"):
+        twoway.baseline(s, "wrong")
+    bench.put(bench.local, "b.txt", "y")
+    with pytest.raises(Refused, match="no baseline/resync plan|not"):
+        twoway.baseline(s, "0" * 16)
+    p2 = twoway.plan(s)
+    assert p2["plan_id"] != p["plan_id"]
+    with pytest.raises(Refused, match="not"):
+        twoway.baseline(s, p["plan_id"])
+    assert twoway.baseline(s, p2["plan_id"])["outcome"] == "done"
+
+
+def test_a_plan_that_does_not_fit_the_disk_is_not_accepted(bench):
+    bench.put(bench.remote, "big.bin", "x" * 1000)
+    s = bench.setup(keep_free="99%")
+    p = twoway.plan(s)
+    assert p["fits"] is False and p["down"]["bytes"] == 1000
+    with pytest.raises(Refused, match="no longer fits"):
+        twoway.baseline(s, p["plan_id"])
+    assert "big.bin" not in files(bench.local)
+
+
+def test_a_plan_with_room_is_accepted_even_when_keep_free_is_large(bench):
+    bench.put(bench.remote, "small.txt", "x")
+    s = bench.setup(keep_free="1%")
+    p = twoway.plan(s)
+    assert p["fits"] is True
+    assert twoway.baseline(s, p["plan_id"])["outcome"] == "done"
+    assert "small.txt" in files(bench.local)
+
+
+def test_an_ordinary_run_moves_both_ways_and_follows_a_rename(bench):
+    s = started(bench)
+    bench.put(bench.local, "new-here.txt", "mine")
+    bench.put(bench.remote, "new-there.txt", "theirs")
+    (bench.local / "f00.txt").rename(bench.local / "renamed.txt")
+    out = twoway.run(s)
+    assert out["outcome"] == "done", out
+    assert (bench.remote / "new-here.txt").read_text() == "mine"
+    assert (bench.local / "new-there.txt").read_text() == "theirs"
+    assert "renamed.txt" in files(bench.remote) and "f00.txt" not in files(bench.remote)
+    assert out["up"]["files"] >= 1 and out["down"]["files"] == 1
+
+
+def test_a_run_that_would_delete_most_of_a_side_stops_and_deletes_nothing(bench):
+    s = started(bench, n_local=20)
+    for i in range(8):  # 8 of 21 files is 38%: over the 10% limit, and under rclone's own default of 50%
+        (bench.local / f"f{i:02}.txt").unlink()
+    before = files(bench.remote)
+    out = twoway.run(s)
+    assert out["outcome"] == "refused" and out["why"] == "max_delete", out
+    assert files(bench.remote) == before
+    # without the dry run in front, rclone's own limit stops the real run, and nothing is deleted
+    out = twoway.run(s, dry_first=False)
+    assert out["outcome"] == "failed" and out["why"] == "max_delete", out
+    assert files(bench.remote) == before
+
+
+def test_a_delete_under_the_limit_goes_through_and_the_remote_one_is_kept_here(bench):
+    s = started(bench, n_local=20)
+    (bench.local / "f00.txt").unlink()
+    bench.remote.joinpath("f01.txt").unlink()
+    out = twoway.run(s)
+    assert out["outcome"] == "done", out
+    assert "f00.txt" not in files(bench.remote) and "f01.txt" not in files(bench.local)
+    kept = [p for p in (s.base / "removed").rglob("f01.txt")]
+    assert len(kept) == 1 and kept[0].read_text() == "local 1"
+
+
+def test_a_side_that_lost_its_marker_stops_the_run(bench):
+    s = started(bench, n_local=10)
+    bench.put(bench.local, "after.txt", "x")
+    (bench.remote / rclone.MARKER).unlink()
+    out = twoway.run(s)
+    assert out["outcome"] in ("failed", "refused") and out["why"] == "marker_missing", out
+    assert "after.txt" not in files(bench.remote)
+
+
+def test_an_empty_remote_is_never_read_as_everything_deleted(bench):
+    s = started(bench, n_local=10)
+    for p in list(bench.remote.rglob("*")):
+        if p.is_file():
+            p.unlink()
+    out = twoway.run(s)
+    assert out["outcome"] != "done"
+    assert len([f for f in files(bench.local) if f.startswith("f")]) == 10
+
+
+def test_a_missing_local_marker_stops_before_rclone_runs(bench):
+    s = started(bench)
+    (bench.local / rclone.MARKER).unlink()
+    out = twoway.run(s)
+    assert out["outcome"] == "refused" and out["why"] == "marker_missing"
+    with pytest.raises(Refused, match="marker file is missing"):
+        twoway.plan(s)
+    assert rclone.MARKER not in files(bench.local)
+
+
+def test_an_unplugged_local_disk_is_not_created_for_the_first_run(bench):
+    s = bench.setup()
+    bench.local.rmdir()
+    with pytest.raises(Refused, match="not a folder here"):
+        twoway.plan(s)
+    assert not bench.local.exists()
+
+
+def test_a_changed_filter_list_is_refused_and_a_resync_is_a_plan_first(bench):
+    s = started(bench, n_local=6)
+    bench.put(bench.local, "keep.txt", "k")
+    twoway.run(s)
+    bench.ignore = ["*.tmp"]
+    s2 = bench.setup()
+    st = twoway.status(s2)
+    assert st["state"] == "filters_changed" and any("tmp" in l for l in st["filters_change"]["added"])
+    bench.put(bench.local, "work.tmp", "t")
+    out = twoway.run(s2)
+    assert out["outcome"] == "refused" and out["why"] == "filters_changed" and out["filters_change"]["added"]
+    assert "work.tmp" not in files(bench.remote)
+    with pytest.raises(Refused, match="resync"):
+        twoway.plan(s2)
+    # a file deleted on the remote since the last run comes back under a resync, and the plan says so
+    (bench.remote / "f00.txt").unlink()
+    p = twoway.plan(s2, resync=True)
+    assert p["kind"] == "resync" and "only copies" in p["warning"]
+    assert "f00.txt" in p["up"]["sample"], p
+    assert twoway.baseline(s2, p["plan_id"])["outcome"] == "done"
+    assert twoway.status(s2)["state"] == "ready"
+    assert "work.tmp" not in files(bench.remote)
+    assert twoway.run(s2)["outcome"] == "done"
+
+
+def test_a_filter_change_in_one_folder_leaves_another_folder_alone(bench, tmp_path):
+    a = started(bench, n_local=5)
+    other = Bench(tmp_path, key="photos")
+    b = started(other, n_local=5)
+    bench.ignore = ["*.tmp"]
+    assert twoway.status(bench.setup())["state"] == "filters_changed"
+    assert twoway.status(b)["state"] == "ready"
+    other.put(other.local, "p.txt", "p")
+    assert twoway.run(b)["outcome"] == "done"
+    assert a.base != b.base and (b.base / "work").exists() and (a.base / "work").exists()
+
+
+def test_a_second_run_at_once_is_refused(bench):
+    s = started(bench)
+    with twoway._locked(s):
+        with pytest.raises(Refused, match="already being"):
+            twoway.run(s)
+
+
+def test_a_folder_with_no_baseline_does_not_run(bench):
+    s = bench.setup()
+    assert twoway.run(s)["why"] == "no_baseline"
+
+
+def test_a_run_cut_off_before_it_ended_says_so(bench):
+    s = started(bench)
+    st = twoway._read_state(s)
+    st["running"] = {"since": "2026-01-01T00:00:00+00:00"}
+    twoway._write_state(s, st)
+    assert twoway.status(s)["state"] == "interrupted"
+    assert twoway.run(s)["why"] == "interrupted"
+
+
+def test_the_trash_is_on_and_gdocs_are_skipped_in_the_line_that_runs(bench):
+    s = bench.setup()
+    line = twoway._args(s, filters_file=s.path("filters.txt"))
+    assert "--drive-use-trash=true" in line and "--drive-skip-gdocs" in line and "--track-renames" in line
+    assert "--force" not in line and "--resync" not in line
+    rclone.check(line)
+
+
+def test_plan_numbers_agree_with_what_an_ordinary_run_does(bench):
+    s = started(bench, n_local=10)
+    bench.put(bench.local, "a.txt", "aaaa")
+    bench.put(bench.remote, "b.txt", "bbbbbb")
+    p = twoway.plan(s)
+    assert p["kind"] == "run" and p["up"]["bytes"] == 4 and p["down"]["bytes"] == 6
+    out = twoway.run(s)
+    assert out["up"]["bytes"] == 4 and out["down"]["bytes"] == 6
+
+
+def test_the_config_and_the_command_read_a_folder_and_name_what_it_lacks(bench, tmp_path, capsys):
+    from billspc import cli, config
+    pwdir = tmp_path / "pws"
+    pwdir.mkdir()
+    (pwdir / "billspc-gd").write_text("x")
+    toml = tmp_path / "config.toml"
+    toml.write_text(f"""
+[billspc]
+state_dir = "{bench.state}"
+password_store = "files"
+password_dir = "{pwdir}"
+[remotes.gd]
+config = "{bench.conf}"
+[folders.docs]
+path = "{bench.local}"
+remote = "gd"
+remote_path = "/docs/"
+max_delete = 7
+keep_free = "20%"
+[folders.bare]
+path = "{bench.local}"
+remote = "gd"
+""")
+    cfg = config.load(toml)
+    cfg.apply()
+    assert rclone.TWOWAY_DIR == bench.state / "twoway"
+    one = cfg.twoway("docs")
+    assert one.folder.remote == "gd:docs" and one.folder.max_delete == 7 and one.folder.keep_free == "20%"
+    with pytest.raises(ValueError, match="remote_path"):
+        cfg.twoway("bare")
+    assert cli.main(["--config", str(toml), "twoway", "status", "docs"]) == 0
+    assert '"state": "new"' in capsys.readouterr().out
+    assert cli.main(["--config", str(toml), "twoway", "accept", "docs"]) == 2
