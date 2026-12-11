@@ -12,6 +12,8 @@ IGNORE_RULES. The same files hold Insync's sign-ins, so this module reads them c
   is prepared, so an alias cannot rename a column past it), and returns any value shaped like a token
   or a key as "[refused: <what it looked like>]".
 - `ignore_rules()` returns one account's ignore rules, each line through the same guard.
+- `synced_gone()` lists the files an account's record holds as synced that are gone from this
+  computer now: what a restarted Insync would read as deletions made here and carry to the cloud.
 
 Databases are opened read only (mode=ro with query_only). SQLite then reads an unfolded WAL (Insync
 quit while its files were open leaves one) and changes neither the database nor the WAL. Opening
@@ -19,16 +21,20 @@ with immutable=1 would write nothing at all, but it would also miss tables that 
 
     billspc insync schema [file.db ...]
     billspc insync rules [file.db]
+    billspc insync gone [file.db ...]
 """
 from __future__ import annotations
 
 import json
 import math
+import os
 import re
 import sqlite3
 import sys
 from collections import Counter
+from dataclasses import dataclass, field
 from pathlib import Path
+from typing import Callable, Optional
 from urllib.parse import quote
 
 #: where Insync keeps its databases on macOS
@@ -120,6 +126,10 @@ class Reader:
         if action == sqlite3.SQLITE_READ:
             if arg2 in self.allow.get(arg1, ()):
                 return sqlite3.SQLITE_OK
+            # a scan through a covering index reads the row's own id, which SQLite reports with an
+            # empty column name. It carries no column's value, so an allowed table may be read so
+            if arg2 == "" and arg1 in self.allow:
+                return sqlite3.SQLITE_OK
             self.denied.append(f"{arg1}.{arg2}")
             return sqlite3.SQLITE_DENY
         if action in (sqlite3.SQLITE_SELECT, sqlite3.SQLITE_FUNCTION):
@@ -195,6 +205,121 @@ def ignore_rules(path: Path) -> list[str]:
     if bad:
         raise Refused(f"{len(bad)} line(s) of the ignore rules look like secrets ({bad[0]}); nothing read")
     return lines
+
+
+#: the (table -> columns) synced_gone reads: the tree of items, each item's local row, and whether it
+#: has a cloud row. Never a cloud name, id or checksum
+TREE_COLUMNS: dict[str, frozenset[str]] = {
+    "nodes": frozenset({"node_id", "parent_id"}),
+    "fs_items": frozenset({"node_id", "fs_name", "fs_type", "fs_size"}),
+    "cl_items": frozenset({"node_id"}),
+}
+#: the item an account database keeps for the account's own folder on this computer. Its local name
+#: is that folder's full path
+ROOT_NODE = -1
+#: the local type of a regular file (a folder is "D")
+FILE = "R"
+#: how deep a chain of folders may go before it is read as broken (a loop in a damaged database)
+MAX_DEPTH = 4096
+
+
+@dataclass(frozen=True)
+class Gone:
+    """One synced file whose local copy is gone: its path under the account's folder, each name
+    through the guard (a name shaped like a secret is shown as [refused: ...]), and the size the
+    record kept for it."""
+    path: str
+    size: int
+
+
+@dataclass
+class SyncedGone:
+    """What synced_gone found in one account database.
+
+    `root` is the account's folder on this computer, or None when the database names none. `synced`
+    counts the files the record holds on both sides and places under that folder, `gone` lists
+    those whose local copy is gone now, `skipped` counts the gone files the caller's `skip` left
+    out, and `unplaced` counts files with both rows whose chain of folders does not reach the root,
+    so they have no local path to compare."""
+    root: Optional[Path]
+    synced: int = 0
+    gone: list[Gone] = field(default_factory=list)
+    skipped: int = 0
+    unplaced: int = 0
+
+    @property
+    def gone_bytes(self) -> int:
+        return sum(g.size for g in self.gone)
+
+
+def _placer(parent: dict, local: dict) -> Callable[[int], Optional[tuple]]:
+    """A function that gives an item's local names from the root down, or None when its chain of
+    folders breaks: an item with no node, or a folder with no local row. Each chain is walked once."""
+    memo: dict = {ROOT_NODE: ()}
+
+    def place(n):
+        chain = []
+        m = n
+        while m not in memo:
+            if m not in parent or m not in local or len(chain) > MAX_DEPTH:
+                for c in chain:
+                    memo[c] = None
+                return None
+            chain.append(m)
+            m = parent[m]
+        base = memo[m]
+        for c in reversed(chain):
+            base = None if base is None else base + (local[c][0],)
+            memo[c] = base
+        return memo[n]
+
+    return place
+
+
+def synced_gone(path: Path, *, exists: Callable[[Path], bool] = os.path.lexists,
+                skip: Optional[Callable[[str], bool]] = None) -> SyncedGone:
+    """The files an account's record holds as synced that are gone from this computer now.
+
+    Insync keeps, for each item, a node in a tree (nodes), the local file it last saw (fs_items)
+    and the cloud file it last saw (cl_items). An item with both rows is one it synced. A two-way
+    sync engine that keeps such a record reads a synced file it no longer finds locally as a
+    deletion made on this computer, and carries that deletion to the cloud. So before Insync is
+    started again after a pause, this lists what such a start may delete.
+
+    A file is placed by walking its folders up to the account's own folder (ROOT_NODE, whose local
+    name is the folder's full path). A file whose walk breaks is counted in `unplaced`. `skip` is
+    given each gone file's path relative to the root, as stored, and returns True to leave it out
+    (for example paths the caller keeps out of every sync); those are counted in `skipped`.
+
+    Names are read as stored only to look each file up on this computer. What is returned has each
+    name through the guard, so a name shaped like a secret never leaves this function."""
+    with Reader(path, TREE_COLUMNS) as reader:
+        parent = dict(reader._select("SELECT node_id, parent_id FROM nodes", ()))
+        local = {n: (name, kind, size) for n, name, kind, size in
+                 reader._select("SELECT node_id, fs_name, fs_type, fs_size FROM fs_items", ())}
+        cloud = {n for (n,) in reader._select("SELECT node_id FROM cl_items", ())}
+    top = local.get(ROOT_NODE)
+    root = Path(top[0]) if top and isinstance(top[0], str) and os.path.isabs(top[0]) else None
+    out = SyncedGone(root=root)
+    place = _placer(parent, local)
+    for n in sorted(local.keys() & cloud, key=str):
+        if local[n][1] != FILE:
+            continue
+        names = place(n)
+        if names is None or root is None or not names or not all(isinstance(x, str) for x in names):
+            out.unplaced += 1
+            continue
+        out.synced += 1
+        rel = "/".join(names)
+        if exists(root / rel):
+            continue
+        if skip is not None and skip(rel):
+            out.skipped += 1
+            continue
+        size = local[n][2]
+        out.gone.append(Gone("/".join(str(_guard(x)) for x in names), int(size) if isinstance(size, int) else 0))
+    out.gone.sort(key=lambda g: g.path)
+    return out
 
 
 def databases(root: Path = DATA_DIR) -> list[Path]:
