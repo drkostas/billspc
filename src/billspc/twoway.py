@@ -16,7 +16,8 @@ accepts, and the allowlist still refuses every other. Each safeguard is a flag t
 - what the run removes from the local side is kept in a folder of its own (`--backup-dir1`)
 - what it removes from Drive goes to Drive's trash (`--drive-use-trash=true`)
 - renames are followed (`--track-renames`), so a rename is a move and not a delete and an upload
-- an interrupted run recovers by itself (`--recover`, `--resilient`)
+- an interrupted run recovers by itself (`--recover`, `--resilient`), and rclone's own lock file of a
+  cut-off run expires after two minutes (`--max-lock`), or it would block every later run
 
 On top of that, this module adds what rclone does not do:
 
@@ -39,6 +40,7 @@ import json
 import os
 import re
 import shutil
+import time
 from contextlib import contextmanager
 from dataclasses import dataclass
 from datetime import datetime, timezone
@@ -53,6 +55,9 @@ PLAN_MAX_AGE_S = 24 * 3600
 #: how many paths of each kind a plan keeps to show a person
 SAMPLE = 25
 #: the default share of the disk that stays free, and of the files a run may delete
+#: how long rclone's own lock file of a cut-off run lasts. It renews the lock a minute short of this
+#: while it runs, so a lock that has expired was left by a run that stopped
+MAX_LOCK = "2m"
 KEEP_FREE = "10%"
 MAX_DELETE = 10
 ANSI = re.compile(r"\x1b\[[0-9;]*m")
@@ -237,7 +242,7 @@ def _args(s: Setup, *, filters_file: Path, backup: Path | None = None, resync: b
     out = ["bisync", str(f.local), f.remote,
            "--check-access", f"--check-filename={rclone.MARKER}", "--recover", "--resilient",
            "--track-renames", "--drive-use-trash=true", "--drive-skip-gdocs", "--drive-skip-shortcuts",
-           f"--max-delete={f.max_delete}", f"--filters-file={filters_file}",
+           f"--max-delete={f.max_delete}", f"--max-lock={MAX_LOCK}", f"--filters-file={filters_file}",
            f"--workdir={s.path('work')}",
            f"--backup-dir1={backup or s.path('removed') / run_id}",
            "--use-json-log", "-v"]
@@ -339,7 +344,8 @@ def summary(moves: dict) -> dict:
 #: what rclone says when it stops, and the plain word for it
 WHY = (("too many deletes", "max_delete"), ("check file check failed", "marker_missing"),
        ("filters file has changed", "filters_changed"), ("must run --resync", "needs_resync"),
-       ("lock file", "locked"), ("not found", "not_found"))
+       ("cannot find prior path1 or path2 listings", "needs_resync"),
+       ("prior lock file found", "locked"), ("not found", "not_found"))
 
 
 def why(text: str, rc: int) -> str:
@@ -353,6 +359,52 @@ def why(text: str, rc: int) -> str:
 def _error_tail(text: str) -> str:
     lines = [_strip(l) for l in (text or "").splitlines() if "ERROR" in l or "Failed" in l or "NOTICE" in l]
     return " | ".join(lines[-4:])[:600]
+
+
+# ------------------------------------------------------------------------------------ rclone's own lock
+
+#: a lock file with nothing readable in it is left alone for this long, in case rclone is writing it
+EMPTY_LOCK_GRACE_S = 120
+
+
+def _is_rclone(pid: int) -> bool:
+    """Whether a process with this id is alive and is an rclone."""
+    try:
+        os.kill(pid, 0)
+    except ProcessLookupError:
+        return False
+    except PermissionError:
+        return True  # alive, and not ours to say more about
+    import subprocess
+    out = subprocess.run(["/bin/ps", "-p", str(pid), "-o", "comm="], capture_output=True, text=True, timeout=10)
+    return "rclone" in os.path.basename(out.stdout.strip())
+
+
+def clear_dead_locks(s: Setup) -> list[str]:
+    """Remove rclone's own lock files in this folder's work folder that no running rclone holds, and
+    return their names. Called under billspc's own lock, so no billspc run is active.
+
+    bisync keeps a lock file while it runs and a cut-off run leaves it. Left alone it blocks every later
+    run of the pair, and --max-lock only makes it expire, after which rclone, finding no files from the
+    interrupted run to recover from, marks the pair as errored and asks for a --resync (measured on
+    rclone 1.75.2 by killing a run as soon as its lock appeared). The lock names the process that
+    wrote it, so a lock whose process is gone is removed here, which is what deleting it by hand does,
+    and one whose process is a live rclone is kept, so a run that is only slow is never run beside."""
+    cleared = []
+    for lck in sorted(s.path("work").glob("*.lck")):
+        try:
+            data = json.loads(lck.read_text())
+        except (OSError, ValueError):
+            data = None
+        pid = data.get("PID") if isinstance(data, dict) else None
+        if isinstance(pid, (str, int)) and str(pid).isdigit() and int(pid) > 0:
+            if _is_rclone(int(pid)):
+                continue
+        elif time.time() - lck.stat().st_mtime < EMPTY_LOCK_GRACE_S:
+            continue
+        lck.unlink(missing_ok=True)
+        cleared.append(lck.name)
+    return cleared
 
 
 # ------------------------------------------------------------------------------------ the marker
@@ -474,6 +526,7 @@ def plan(s: Setup, *, resync: bool = False, hold: Hold | None = None) -> dict:
         s.base.mkdir(parents=True, exist_ok=True)
         ffile = s.path("filters.txt") if kind == "run" else s.path("filters.plan.txt")
         filters_mod.write_filter_file(ffile, lines)
+        clear_dead_locks(s)
         r = _run(s, _args(s, filters_file=ffile, resync=kind != "run", dry=True))
         log = rclone.json_log(r.stdout + "\n" + r.stderr)
         if r.returncode != 0:
@@ -530,6 +583,7 @@ def baseline(s: Setup, accept: str, *, hold: Hold | None = None) -> dict:
         lines = p["filters_lines"]
         ffile = s.path("filters.txt")
         filters_mod.write_filter_file(ffile, lines)
+        clear_dead_locks(s)
         st["running"] = {"since": _now().isoformat(), "plan_id": accept}
         _write_state(s, st)
         r = _run(s, _args(s, filters_file=ffile, resync=True))
@@ -582,6 +636,7 @@ def run(s: Setup, *, dry_first: bool = True, hold: Hold | None = None) -> dict:
                                             "empty or the wrong disk, so nothing runs")
         ffile = s.path("filters.txt")
         filters_mod.write_filter_file(ffile, base.get("filters_lines") or lines)
+        lock_cleared = clear_dead_locks(s)
         if dry_first:
             d = _run(s, _args(s, filters_file=ffile, dry=True))
             if d.returncode != 0:
@@ -601,6 +656,8 @@ def run(s: Setup, *, dry_first: bool = True, hold: Hold | None = None) -> dict:
                 **summary(read_moves(log, str(f.local), f.remote))}
         if recovered:
             done["recovered"] = recovered
+        if lock_cleared:
+            done["lock_cleared"] = lock_cleared
         st["last_run"] = done
         _write_state(s, st)
         return {"outcome": "done" if r.returncode == 0 else "failed", "why": word,

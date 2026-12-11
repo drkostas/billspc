@@ -227,7 +227,7 @@ def test_version_comparison(monkeypatch):
 FLAG_LINE = re.compile(r"^\s+(?:-([a-zA-Z0-9]), )?(--[a-z0-9][a-z0-9-]*)(?: ([A-Za-z]+))?\s", re.M)
 BISYNC = ["bisync", "/home/me/Docs", "gd:Docs", "--check-access", f"--check-filename={rclone.MARKER}",
           "--recover", "--resilient", "--track-renames", "--drive-use-trash=true", "--drive-skip-gdocs",
-          "--drive-skip-shortcuts", "--max-delete=10", "--filters-file=/state/twoway/docs/filters.txt",
+          "--drive-skip-shortcuts", "--max-delete=10", "--max-lock=2m", "--filters-file=/state/twoway/docs/filters.txt",
           "--workdir=/state/twoway/docs/work", "--backup-dir1=/state/twoway/docs/removed/run1"]
 BASE = {"bisync": BISYNC, "version": ["version"], "listremotes": ["listremotes"], "about": ["about", "gd:"],
         "lsjson": ["lsjson", "gd:"], "check": ["check", "/x", "gd:"],
@@ -454,7 +454,7 @@ def test_the_guarded_bisync_line_passes_and_so_do_its_dry_run_and_resync():
 
 @pytest.mark.parametrize("flag", ["--check-access", f"--check-filename={rclone.MARKER}", "--recover", "--resilient",
                                   "--track-renames", "--drive-use-trash=true", "--drive-skip-gdocs",
-                                  "--drive-skip-shortcuts", "--max-delete", "--filters-file", "--workdir",
+                                  "--drive-skip-shortcuts", "--max-delete", "--max-lock", "--filters-file", "--workdir",
                                   "--backup-dir1"])
 def test_a_bisync_line_missing_one_safeguard_is_refused(flag):
     assert refused(without(flag.split("=", 1)[0])) is not None
@@ -468,7 +468,9 @@ def test_bisync_is_refused_beside_a_wrong_safeguard():
                 ["--drive-use-trash=false"], ["--check-access=false"]):
         assert refused([*BISYNC, *bad]) is not None, bad
     for old, new in (("--max-delete", "--max-delete=51"), ("--max-delete", "--max-delete=0"),
-                     ("--max-delete", "--max-delete=-1"), ("--max-delete", "--max-delete=10%"),
+                     ("--max-delete", "--max-delete=-1"), ("--max-lock", "--max-lock=0"), ("--max-lock", "--max-lock=1m"),
+                     ("--max-lock", "--max-lock=119s"), ("--max-lock", "--max-lock=25h"), ("--max-lock", "--max-lock=2"),
+                     ("--max-lock", "--max-lock=2 m"), ("--max-lock", "--max-lock="), ("--max-delete", "--max-delete=10%"),
                      ("--drive-use-trash", "--drive-use-trash=false"), ("--check-filename", "--check-filename=other"),
                      ("--filters-file", "--filters-file=/elsewhere/f.txt"), ("--workdir", "--workdir=/state/twoway/../x"),
                      ("--backup-dir1", "--backup-dir1=/home/me/Docs/removed"),
@@ -476,6 +478,8 @@ def test_bisync_is_refused_beside_a_wrong_safeguard():
                      ("--backup-dir1", "--backup-dir1=removed")):
         assert refused(swapped(old, new)) is not None, new
     assert refused(swapped("--max-delete", "--max-delete=50")) is None
+    for ok in ("--max-lock=2m", "--max-lock=120s", "--max-lock=1h30m", "--max-lock=24h"):
+        assert refused(swapped("--max-lock", ok)) is None, ok
 
 
 def test_bisync_takes_each_value_with_its_equals_sign():

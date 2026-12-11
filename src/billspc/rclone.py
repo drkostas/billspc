@@ -104,14 +104,20 @@ BISYNC_REQUIRED = ("--check-access", f"--check-filename={MARKER}", "--recover", 
                    "--track-renames", "--drive-use-trash=true", "--drive-skip-gdocs",
                    "--drive-skip-shortcuts")
 #: and these with a value of their own, checked one by one
-BISYNC_VALUED_REQUIRED = ("--max-delete", "--filters-file", "--workdir", "--backup-dir1")
+BISYNC_VALUED_REQUIRED = ("--max-delete", "--max-lock", "--filters-file", "--workdir", "--backup-dir1")
+#: the shortest --max-lock rclone takes, in seconds, and the longest this module allows. bisync leaves
+#: a lock file in its workdir while it runs. A run cut off leaves it, and without --max-lock it blocks
+#: every later run of the same two folders until someone deletes it by hand. The limit is read from the
+#: lock by the LATER run but set by the run that LEFT it, so every run must carry it, the first too
+MAX_LOCK_MIN_S = 120
+MAX_LOCK_MAX_S = 24 * 3600
 #: the long flags a bisync may carry
 BISYNC_FLAGS = tuple(sorted({f.split("=", 1)[0] for f in BISYNC_REQUIRED} | set(BISYNC_VALUED_REQUIRED))) + ("--resync", "--resync-mode", "--dry-run", "--use-json-log", "--verbose", "--log-level",
                  "--stats", "--transfers", "--checkers", "--tpslimit", "--tpslimit-burst", "--bwlimit",
                  "--drive-pacer-min-sleep", "--drive-pacer-burst", "--drive-chunk-size",
                  "--drive-upload-cutoff", "--max-duration")
 #: the bisync flags that take a value, which must be written with its `=`
-BISYNC_VALUED = ("--check-filename", "--max-delete", "--filters-file", "--workdir", "--backup-dir1",
+BISYNC_VALUED = ("--check-filename", "--max-delete", "--max-lock", "--filters-file", "--workdir", "--backup-dir1",
                  "--resync-mode", "--log-level", "--stats", "--transfers", "--checkers", "--tpslimit",
                  "--tpslimit-burst", "--bwlimit", "--drive-pacer-min-sleep", "--drive-pacer-burst",
                  "--drive-chunk-size", "--drive-upload-cutoff", "--max-duration")
@@ -346,6 +352,16 @@ def check(args: list[str]) -> None:
         raise Refused("rclone copy runs only with --files-from, so it copies a listed set")
 
 
+_GO_DURATION = re.compile(r"(\d+)(h|m|s)")
+
+
+def go_seconds(text: str) -> int | None:
+    """A Go duration such as 2m, 90s or 1h30m, in whole seconds, or None when it is not one."""
+    if not re.fullmatch(r"(?:\d+(?:h|m|s))+", text or ""):
+        return None
+    return sum(int(n) * {"h": 3600, "m": 60, "s": 1}[u] for n, u in _GO_DURATION.findall(text))
+
+
 def _twoway_dir() -> Path | None:
     d = TWOWAY_DIR() if callable(TWOWAY_DIR) else TWOWAY_DIR
     return Path(d) if d else None
@@ -371,7 +387,8 @@ def check_bisync(rest: list[str], words: list[str]) -> None:
       stops the run instead of reading as everything deleted
     - --max-delete as a share of the files, between 1 and MAX_DELETE_PERCENT, and never --force
     - renames followed, Drive's trash on, Google documents and shortcuts left alone, and the
-      interruption flags (--recover, --resilient) on
+      interruption flags (--recover, --resilient) on, with --max-lock so rclone's own lock file of a
+      run that was cut off expires (2m to 24h)
     - the filters file, the state folder and the folder for what the run removes from the local side
       (--backup-dir1) all inside TWOWAY_DIR, and the removed files never inside the synced folder
     - --resync only with --resync-mode=newer, so a conflict keeps the newer file rather than choosing the
@@ -401,6 +418,10 @@ def check_bisync(rest: list[str], words: list[str]) -> None:
     for name in ("--dry-run", "--resync", "--use-json-log"):
         if name in flags and flags[name] is not None:
             raise Refused(f"rclone bisync takes {name} bare, never with a value")
+    lock = go_seconds(flags["--max-lock"])
+    if lock is None or not MAX_LOCK_MIN_S <= lock <= MAX_LOCK_MAX_S:
+        raise Refused(f"rclone bisync --max-lock is a duration from 2m to 24h, such as 2m, not "
+                      f"{flags['--max-lock']!r}: a lock left by a cut-off run must expire, and 0 never does")
     pct = flags["--max-delete"]
     if not pct.isdigit() or not 1 <= int(pct) <= MAX_DELETE_PERCENT:
         raise Refused(f"rclone bisync --max-delete is a share of the files between 1 and "

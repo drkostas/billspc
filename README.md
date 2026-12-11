@@ -84,6 +84,8 @@ billspc twoway status docs
 
 The plan says how many files and bytes would go up and come down, what would be deleted on each side, and whether what comes down fits the free disk with `keep_free` left over. A plan that does not fit is refused when accepted. A yes carries only to the plan it was given for, and only for a day. The marker is placed once, when the folder is first planned, and the local folder is never created, so a disk that is not plugged in stops that first run. A marker that is missing later stops the run and is not put back.
 
+A run that is cut off leaves rclone's own lock file, which blocks every later run of the same two folders. billspc removes a lock whose process is gone (and keeps one held by a live rclone, so a slow run is never run beside), and every run also carries `--max-lock=2m` as rclone's own expiry. Expiry alone is not enough: measured on rclone 1.75.2, a run killed just after its lock appeared left nothing to recover from, and once the lock expired the next run marked the pair as errored and asked for a `--resync`.
+
 A change to a folder's filters is never silent. `run` refuses with `filters_changed` and lists the lines added and removed. The way forward is `billspc twoway plan docs --resync`, whose numbers include what would come back, and the same explicit accept. The plan counts a renamed file as a copy and a delete, because rclone finds renames while it transfers.
 
 ```toml

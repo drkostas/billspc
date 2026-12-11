@@ -11,6 +11,7 @@ import os
 import shutil
 import tempfile
 import time
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
 import pytest
@@ -444,3 +445,109 @@ def test_the_listing_gives_every_two_way_folder_with_its_paths(bench, tmp_path):
     rows = twoway.listing({"docs": a, "photos": b})
     assert [r["folder"] for r in rows] == ["docs", "photos"]
     assert rows[0]["local"] == str(bench.local) and rows[0]["remote"] == "gd:docs" and rows[1]["state"] == "ready"
+
+
+def _lock_data(lock: Path) -> dict:
+    """What a lock file holds, or {} while rclone is still writing it."""
+    try:
+        data = json.loads(lock.read_text())
+    except (OSError, ValueError):
+        return {}
+    return data if isinstance(data, dict) else {}
+
+
+def cut_off_rclone(bench, s: twoway.Setup) -> Path:
+    """Start a real bisync of this folder and kill it with SIGKILL as soon as its lock file appears,
+    having stopped it first so it cannot finish in between. Return the lock file it left behind. The
+    folder holds a few thousand files so that the run is still listing them when the lock is seen."""
+    import signal
+    for i in range(4000):
+        bench.put(bench.local, f"many/f{i:04}.txt", f"{i}")
+    bench.put(bench.local, "slow.bin", "x" * 150_000)
+    proc = rclone.popen(twoway._args(s, filters_file=s.path("filters.txt"), backup=s.path("removed") / "cut"),
+                        config=s.config, password_command=s.password_command, env=s.env)
+    locks: list[Path] = []
+    for _ in range(5000):
+        locks = [l for l in (s.base / "work").glob("*.lck") if _lock_data(l).get("TimeExpires")]
+        if locks or proc.poll() is not None:
+            break
+        time.sleep(0.001)
+    if proc.poll() is None:
+        proc.send_signal(signal.SIGSTOP)
+    assert locks and proc.poll() is None, "rclone ended before it could be cut off"
+    proc.send_signal(signal.SIGKILL)
+    proc.wait()
+    assert locks[0].exists(), "a killed rclone left no lock file"
+    return locks[0]
+
+
+def age_lock(lock: Path, minutes: int) -> None:
+    """Move the lock's own times back, as if it had been left there that long ago."""
+    data = _lock_data(lock)
+    for key in ("TimeRenewed", "TimeExpires"):
+        if data.get(key):
+            t = datetime.fromisoformat(data[key].replace("Z", "+00:00")) - timedelta(minutes=minutes)
+            data[key] = t.isoformat()
+    lock.write_text(json.dumps(data))
+
+
+def test_the_lock_a_killed_rclone_left_is_cleared_and_the_next_run_goes_ahead(bench):
+    s = started(bench)
+    lock = cut_off_rclone(bench, s)
+    assert json.loads(lock.read_text()).get("TimeExpires"), "the run left a lock with no expiry"
+    out = twoway.run(s, dry_first=False)
+    assert out["outcome"] == "done", out
+    assert out["lock_cleared"] == [lock.name]
+    assert (bench.remote / "slow.bin").exists() and (bench.remote / "many" / "f3999.txt").exists()
+    assert not list((s.base / "work").glob("*.lck"))
+    assert "lock_cleared" not in twoway.run(s)
+
+
+def test_rclone_alone_would_send_that_pair_to_a_resync_once_the_lock_expired(bench):
+    """Why billspc clears the dead lock itself: with only --max-lock, an expired lock left before rclone
+    wrote anything to recover from makes the next run mark the pair errored and ask for a resync."""
+    s = started(bench)
+    lock = cut_off_rclone(bench, s)
+    age_lock(lock, 10)
+    args = twoway._args(s, filters_file=s.path("filters.txt"))
+    r = rclone.run(args, config=s.config, password_command=s.password_command, env=s.env, timeout=60)
+    assert r.returncode != 0 and "cannot find prior" in r.stderr
+    assert twoway.why(r.stderr, r.returncode) == "needs_resync"
+
+
+def test_a_lock_held_by_a_live_rclone_is_kept_and_blocks_the_run(bench):
+    import signal
+    s = started(bench)
+    for i in range(4000):
+        bench.put(bench.local, f"many/f{i:04}.txt", f"{i}")
+    proc = rclone.popen(twoway._args(s, filters_file=s.path("filters.txt"), backup=s.path("removed") / "live"),
+                        config=s.config, password_command=s.password_command, env=s.env)
+    try:
+        for _ in range(5000):
+            if any(_lock_data(l).get("PID") for l in (s.base / "work").glob("*.lck")) or proc.poll() is not None:
+                break
+            time.sleep(0.001)
+        assert proc.poll() is None
+        proc.send_signal(signal.SIGSTOP)  # alive, and still holding its lock
+        out = twoway.run(s, dry_first=False)
+        assert out["outcome"] != "done" and out["why"] == "locked", out
+        assert list((s.base / "work").glob("*.lck")), "a live rclone's lock was removed"
+    finally:
+        proc.send_signal(signal.SIGKILL)
+        proc.wait()
+    assert twoway.run(s, dry_first=False)["outcome"] == "done"
+
+
+def test_an_unreadable_lock_is_left_alone_while_it_is_new_and_cleared_when_it_is_old(bench):
+    s = started(bench)
+    lock = s.base / "work" / "pair.lck"
+    lock.write_text("")
+    assert twoway.clear_dead_locks(s) == [] and lock.exists()
+    os.utime(lock, (time.time() - 600, time.time() - 600))
+    assert twoway.clear_dead_locks(s) == ["pair.lck"] and not lock.exists()
+
+
+def test_every_line_that_runs_carries_the_lock_limit(bench):
+    s = bench.setup()
+    for kw in ({}, {"dry": True}, {"resync": True}):
+        assert "--max-lock=2m" in twoway._args(s, filters_file=s.path("filters.txt"), **kw)
