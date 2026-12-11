@@ -224,8 +224,12 @@ def test_version_comparison(monkeypatch):
 
 # ---------------------------------------------------------------- against the installed rclone
 
-FLAG_LINE = re.compile(r"^\s+(?:-([a-zA-Z]), )?(--[a-z0-9][a-z0-9-]*)(?: ([A-Za-z]+))?\s", re.M)
-BASE = {"version": ["version"], "listremotes": ["listremotes"], "about": ["about", "gd:"],
+FLAG_LINE = re.compile(r"^\s+(?:-([a-zA-Z0-9]), )?(--[a-z0-9][a-z0-9-]*)(?: ([A-Za-z]+))?\s", re.M)
+BISYNC = ["bisync", "/home/me/Docs", "gd:Docs", "--check-access", f"--check-filename={rclone.MARKER}",
+          "--recover", "--resilient", "--track-renames", "--drive-use-trash=true", "--drive-skip-gdocs",
+          "--drive-skip-shortcuts", "--max-delete=10", "--max-lock=2m", "--filters-file=/state/twoway/docs/filters.txt",
+          "--workdir=/state/twoway/docs/work", "--backup-dir1=/state/twoway/docs/removed/run1"]
+BASE = {"bisync": BISYNC, "version": ["version"], "listremotes": ["listremotes"], "about": ["about", "gd:"],
         "lsjson": ["lsjson", "gd:"], "check": ["check", "/x", "gd:"],
         "copy": ["copy", "/x", "gd:", "--files-from-raw", "/l"],
         "touch": ["touch", PROBE], "deletefile": ["deletefile", PROBE],
@@ -429,3 +433,93 @@ def test_a_command_past_its_timeout_comes_back_failed(tmp_path):
 def test_a_command_that_cannot_start(monkeypatch):
     res = rclone.run(["version"], config=None, password_command=None, rclone="/nonexistent/rclone")
     assert res.returncode == 127
+
+
+# ---------------------------------------------------------------- bisync: only the guarded two-way run
+
+def without(flag: str) -> list[str]:
+    return [a for a in BISYNC if a.split("=", 1)[0] != flag]
+
+
+def swapped(old: str, new: str) -> list[str]:
+    return [new if a.split("=", 1)[0] == old else a for a in BISYNC]
+
+
+def test_the_guarded_bisync_line_passes_and_so_do_its_dry_run_and_resync():
+    assert refused(BISYNC) is None
+    assert refused([*BISYNC, "--dry-run", "--use-json-log", "-v"]) is None
+    assert refused([*BISYNC, "-n"]) is None
+    assert refused([*BISYNC, "--resync", "--resync-mode=newer"]) is None
+
+
+@pytest.mark.parametrize("flag", ["--check-access", f"--check-filename={rclone.MARKER}", "--recover", "--resilient",
+                                  "--track-renames", "--drive-use-trash=true", "--drive-skip-gdocs",
+                                  "--drive-skip-shortcuts", "--max-delete", "--max-lock", "--filters-file", "--workdir",
+                                  "--backup-dir1"])
+def test_a_bisync_line_missing_one_safeguard_is_refused(flag):
+    assert refused(without(flag.split("=", 1)[0])) is not None
+
+
+def test_bisync_is_refused_beside_a_wrong_safeguard():
+    for bad in (["--force"], ["--delete-after"], ["--inplace"], ["--remove-empty-dirs"], ["--conflict-resolve=path1"],
+                ["--backup-dir2=/state/twoway/x"], ["--max-delete-size=1G"], ["--no-cleanup"],
+                ["--resync"], ["--resync", "--resync-mode=path1"], ["--resync-mode=newer"], ["--compare=size"],
+                ["--check-sync=false"], ["--log-level=DEBUG"], ["-vv"], ["--dump=headers"], ["-1"],
+                ["--drive-use-trash=false"], ["--check-access=false"]):
+        assert refused([*BISYNC, *bad]) is not None, bad
+    for old, new in (("--max-delete", "--max-delete=51"), ("--max-delete", "--max-delete=0"),
+                     ("--max-delete", "--max-delete=-1"), ("--max-lock", "--max-lock=0"), ("--max-lock", "--max-lock=1m"),
+                     ("--max-lock", "--max-lock=119s"), ("--max-lock", "--max-lock=25h"), ("--max-lock", "--max-lock=2"),
+                     ("--max-lock", "--max-lock=2 m"), ("--max-lock", "--max-lock="), ("--max-delete", "--max-delete=10%"),
+                     ("--drive-use-trash", "--drive-use-trash=false"), ("--check-filename", "--check-filename=other"),
+                     ("--filters-file", "--filters-file=/elsewhere/f.txt"), ("--workdir", "--workdir=/state/twoway/../x"),
+                     ("--backup-dir1", "--backup-dir1=/home/me/Docs/removed"),
+                     ("--backup-dir1", "--backup-dir1=/home/me"), ("--backup-dir1", "--backup-dir1=/home/me/Docs"),
+                     ("--backup-dir1", "--backup-dir1=removed")):
+        assert refused(swapped(old, new)) is not None, new
+    assert refused(swapped("--max-delete", "--max-delete=50")) is None
+    for ok in ("--max-lock=2m", "--max-lock=120s", "--max-lock=1h30m", "--max-lock=24h"):
+        assert refused(swapped("--max-lock", ok)) is None, ok
+
+
+def test_bisync_takes_each_value_with_its_equals_sign():
+    spaced = ["--max-delete", "10"]
+    assert refused([a for a in BISYNC if not a.startswith("--max-delete")] + spaced) is not None
+    assert refused([*BISYNC, "--transfers", "4"]) is not None
+    assert refused([*BISYNC, "--transfers=4"]) is None
+
+
+def test_bisync_names_one_local_folder_and_one_folder_of_a_remote():
+    for w in (["gd:Docs", "/home/me/Docs"], ["/home/me/Docs", "gd:"], ["/home/me/Docs", "gd:/"], ["/home/me/Docs", "/x/y"],
+              ["Docs", "gd:Docs"], ["/home/me/Docs", "gd:Docs", "gd:More"], ["gd:A", "gd:B"], ["/home/me/Docs"],
+              ["/home/me/Docs", "gd,token=x:Docs"], ["/home/me/Docs", ":local:/etc"], ["/home/me/Docs", "gd:../Docs"]):
+        assert refused([w[0], *w[1:], *BISYNC[3:]] if False else ["bisync", *w, *BISYNC[3:]]) is not None, w
+    assert refused(["bisync", "/home/me/Docs", "gd:Docs/Sub", *BISYNC[3:]]) is None
+
+
+def test_bisync_needs_its_state_folder_and_stays_outside_it(monkeypatch):
+    monkeypatch.setattr(rclone, "TWOWAY_DIR", None)
+    assert "TWOWAY_DIR" in refused(BISYNC)
+    monkeypatch.setattr(rclone, "TWOWAY_DIR", Path("/state/twoway"))
+    assert refused(["bisync", "/state/twoway/docs", "gd:Docs", *BISYNC[3:]]) is not None
+    assert refused(["bisync", "/state/twoway", "gd:Docs", *BISYNC[3:]]) is not None
+
+
+def test_the_other_two_way_commands_are_still_refused():
+    for cmd in (["sync", "/x", "gd:A"], ["move", "/x", "gd:A"], ["purge", "gd:A"], ["bisync-all"], ["bisync"]):
+        assert refused(cmd) is not None, cmd
+
+
+@needs_rclone
+def test_every_bisync_flag_rclone_lists_is_refused_but_the_chosen_ones():
+    own = raw("bisync", "--help").stdout
+    listed = {m[1]: m[0] for m in FLAG_LINE.findall(raw("help", "flags").stdout + "\n" + own)}
+    through = [f for f in listed if f not in rclone.FLAGS["bisync"] and refused([*BISYNC, f]) is None]
+    through += [f"-{s}" for s in set(listed.values()) - {""} if s not in rclone.SHORT["bisync"]
+                and refused([*BISYNC, f"-{s}"]) is None]
+    assert not through, through[:6]
+    assert [f for f in rclone.FLAGS["bisync"] if f not in listed] == [], "a misspelt flag"
+    typed = {m[1]: m[2] for m in FLAG_LINE.findall(raw("help", "flags").stdout + "\n" + own)}
+    wrong = sorted(f for f in rclone.BISYNC_FLAGS if f not in ("--verbose",)
+                   and (f in rclone.BISYNC_VALUED) != (typed.get(f, "") not in ("", "count")))
+    assert not wrong, wrong

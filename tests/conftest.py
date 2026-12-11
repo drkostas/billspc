@@ -39,3 +39,12 @@ def report_dir(tmp_path, monkeypatch):
     d = tmp_path / "reports"
     monkeypatch.setattr(rclone, "REPORT_DIR", d)
     return d
+
+
+#: the folder the allowlist tests treat as the two-way state folder
+TWOWAY = Path("/state/twoway")
+
+
+@pytest.fixture(autouse=True)
+def twoway_dir(monkeypatch):
+    monkeypatch.setattr(rclone, "TWOWAY_DIR", TWOWAY)
