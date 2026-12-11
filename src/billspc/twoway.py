@@ -159,7 +159,16 @@ class Hold:
             h = _held(s) or {}
             raise Refused(f"{s.folder.key} is already held by {h.get('held_by', 'another caller')} "
                           f"since {h.get('since')}") from None
-        s.path("hold.json").write_text(json.dumps({"held_by": self.who, "since": _now().isoformat()}))
+        # a run or plan already under way is not stopped by a hold, so a hold is given only when none is.
+        # Taking and letting go of the run lock proves it, and anything that starts later sees the hold
+        try:
+            with _locked(s):
+                s.path("hold.json").write_text(json.dumps({"held_by": self.who, "since": _now().isoformat()}))
+        except Refused:
+            fcntl.flock(self._fh, fcntl.LOCK_UN)
+            self._fh.close()
+            self._fh = None
+            raise Refused(f"{s.folder.key} is being planned or run, so it cannot be held now") from None
         return self
 
     def __exit__(self, *exc) -> None:
@@ -367,17 +376,24 @@ def _error_tail(text: str) -> str:
 EMPTY_LOCK_GRACE_S = 120
 
 
-def _is_rclone(pid: int) -> bool:
-    """Whether a process with this id is alive and is an rclone."""
+def _runs_this_pair(pid: int, workdir: Path) -> bool:
+    """Whether a live process is an rclone whose command line names this folder's work folder.
+
+    A process ids are reused, and after a restart they start again from low numbers, so a lock whose
+    process id now belongs to another rclone (a catch-up upload, a consent check, another folder's
+    run) was left by a run that is gone. Every bisync line billspc builds carries --workdir=<folder>,
+    so the command line says which pair a process works for."""
     try:
         os.kill(pid, 0)
     except ProcessLookupError:
         return False
     except PermissionError:
-        return True  # alive, and not ours to say more about
+        return True  # alive and not ours to read, so it is not taken for dead
     import subprocess
-    out = subprocess.run(["/bin/ps", "-p", str(pid), "-o", "comm="], capture_output=True, text=True, timeout=10)
-    return "rclone" in os.path.basename(out.stdout.strip())
+    out = subprocess.run(["/bin/ps", "-ww", "-p", str(pid), "-o", "command="], capture_output=True, text=True,
+                         timeout=10)
+    line = out.stdout.strip()
+    return "rclone" in os.path.basename(line.split(" ", 1)[0]) and f"--workdir={workdir}" in line.split()
 
 
 def clear_dead_locks(s: Setup) -> list[str]:
@@ -389,7 +405,8 @@ def clear_dead_locks(s: Setup) -> list[str]:
     interrupted run to recover from, marks the pair as errored and asks for a --resync (measured on
     rclone 1.75.2 by killing a run as soon as its lock appeared). The lock names the process that
     wrote it, so a lock whose process is gone is removed here, which is what deleting it by hand does,
-    and one whose process is a live rclone is kept, so a run that is only slow is never run beside."""
+    and one whose process is a live rclone working in this folder's work folder is kept, so a run that
+    is only slow is never run beside. Any other process holding the id is not this pair's run."""
     cleared = []
     for lck in sorted(s.path("work").glob("*.lck")):
         try:
@@ -398,7 +415,7 @@ def clear_dead_locks(s: Setup) -> list[str]:
             data = None
         pid = data.get("PID") if isinstance(data, dict) else None
         if isinstance(pid, (str, int)) and str(pid).isdigit() and int(pid) > 0:
-            if _is_rclone(int(pid)):
+            if _runs_this_pair(int(pid), s.path("work")):
                 continue
         elif time.time() - lck.stat().st_mtime < EMPTY_LOCK_GRACE_S:
             continue
@@ -504,11 +521,11 @@ def plan(s: Setup, *, resync: bool = False, hold: Hold | None = None) -> dict:
     of kind `run`. The result holds the plan's id, how many files and bytes would move each way, what
     would be deleted on each side, the free disk against what would come down, and `fits`."""
     f = s.folder
-    _not_held_by_another(s, hold)
     if state_name_length(f) > NAME_ROOM:
         raise Refused(f"{f.key}: the two folders' paths are too long for bisync's state files "
                       f"({state_name_length(f)} of {NAME_ROOM} characters). Sync a folder with a shorter path")
     with _locked(s):
+        _not_held_by_another(s, hold)
         st = _read_state(s)
         base = st.get("baseline")
         kind = "baseline" if base is None else ("resync" if resync else "run")
@@ -576,8 +593,8 @@ def baseline(s: Setup, accept: str, *, hold: Hold | None = None) -> dict:
     deletes nothing: where a file differs the newer one wins. An older local copy goes to the folder
     of removed files, and an older remote copy is overwritten and kept only as the remote's earlier version."""
     f = s.folder
-    _not_held_by_another(s, hold)
     with _locked(s):
+        _not_held_by_another(s, hold)
         st = _read_state(s)
         p = _taken_plan(s, st, accept, ("baseline", "resync"))
         lines = p["filters_lines"]
@@ -612,11 +629,13 @@ def run(s: Setup, *, dry_first: bool = True, hold: Hold | None = None) -> dict:
     fit the free disk. rclone itself stops above --max-delete and when a marker is missing on the
     remote, and the answer says which."""
     f = s.folder
-    held = _held(s)
-    if held is not None and not (hold is not None and hold.setup.base == s.base and hold._fh is not None):
-        return {"outcome": "refused", "why": "held",
-                "detail": f"{f.key} is held by {held.get('held_by')} since {held.get('since')}"}
     with _locked(s):
+        # the hold is tested under the run lock, so a caller that waited for the lock still sees a hold
+        # taken while it waited
+        try:
+            _not_held_by_another(s, hold)
+        except Refused as e:
+            return {"outcome": "refused", "why": "held", "detail": str(e)}
         st = _read_state(s)
         base = st.get("baseline")
         refuse = lambda word, text: {"outcome": "refused", "why": word, "detail": text}  # noqa: E731

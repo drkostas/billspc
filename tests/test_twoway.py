@@ -551,3 +551,58 @@ def test_every_line_that_runs_carries_the_lock_limit(bench):
     s = bench.setup()
     for kw in ({}, {"dry": True}, {"resync": True}):
         assert "--max-lock=2m" in twoway._args(s, filters_file=s.path("filters.txt"), **kw)
+
+
+def test_a_caller_that_waited_for_the_run_lock_still_sees_a_hold_taken_meanwhile(bench):
+    """The hold is tested under the run lock. A caller that has passed no check yet, and takes the lock
+    after a hold began, is refused, which a test made before the lock would have let through."""
+    s = started(bench)
+    bench.put(bench.local, "x.txt", "x")
+    with twoway._locked(s):
+        # a hold cannot begin while a run or plan has the lock
+        with pytest.raises(Refused, match="being planned or run"):
+            twoway.hold(s, "offload").__enter__()
+    h = twoway.hold(s, "offload")
+    h.__enter__()
+    try:
+        # the earlier order of checks: look, then take the lock. Taking the lock first and looking after
+        # is what plan and run do now, and they refuse
+        with twoway._locked(s):
+            pass
+        assert twoway.run(s)["why"] == "held"
+        with pytest.raises(Refused, match="held by offload"):
+            twoway.plan(s)
+    finally:
+        h.__exit__(None, None, None)
+    assert not (bench.remote / "x.txt").exists()
+    assert twoway.run(s)["outcome"] == "done"
+
+
+def test_a_lock_whose_id_now_belongs_to_another_pairs_rclone_is_cleared(bench, tmp_path):
+    """After a restart process ids start again, so the id in a dead lock can be a live rclone that works
+    for another folder. It is not this pair's run, and rclone would treat the lock as expired anyway."""
+    import signal
+    s = started(bench, n_local=4)
+    other = Bench(tmp_path, key="photos")
+    o = started(other, n_local=4)
+    for i in range(4000):
+        other.put(other.local, f"many/f{i:04}.txt", f"{i}")
+    proc = rclone.popen(twoway._args(o, filters_file=o.path("filters.txt"), backup=o.path("removed") / "x"),
+                        config=o.config, password_command=o.password_command, env=o.env)
+    try:
+        for _ in range(5000):
+            if any(_lock_data(l).get("PID") for l in (o.base / "work").glob("*.lck")) or proc.poll() is not None:
+                break
+            time.sleep(0.001)
+        assert proc.poll() is None
+        proc.send_signal(signal.SIGSTOP)
+        stale = s.base / "work" / "stale.lck"
+        stale.write_text(json.dumps({"Session": "x", "PID": str(proc.pid), "TimeRenewed": "2026-01-01T00:00:00Z",
+                                     "TimeExpires": "2026-01-01T00:02:00Z"}))
+        assert twoway._runs_this_pair(proc.pid, o.path("work")) and not twoway._runs_this_pair(proc.pid, s.path("work"))
+        assert twoway.clear_dead_locks(s) == ["stale.lck"] and not stale.exists()
+        # and the other pair's own lock, held by that same live process, is kept
+        assert list((o.base / "work").glob("*.lck")) and twoway.clear_dead_locks(o) == []
+    finally:
+        proc.send_signal(signal.SIGKILL)
+        proc.wait()
