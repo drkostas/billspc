@@ -118,6 +118,72 @@ def _write_state(s: Setup, state: dict) -> None:
     os.replace(tmp, s.path("state.json"))
 
 
+def _held(s: Setup) -> dict | None:
+    """Who holds the folder, from the hold's own lock: {held_by, since}, or None. The lock belongs to
+    the holding process, so a holder that died holds nothing."""
+    if not s.path("hold.lock").exists():
+        return None
+    with open(s.path("hold.lock"), "a+") as fh:
+        try:
+            fcntl.flock(fh, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except OSError:
+            try:
+                return json.loads(s.path("hold.json").read_text())
+            except (OSError, ValueError):
+                return {"held_by": "unknown", "since": None}
+        fcntl.flock(fh, fcntl.LOCK_UN)
+    return None
+
+
+class Hold:
+    """A folder held by a caller. Pass it as `hold=` to `plan`, `baseline` and `run` to act on the
+    folder while holding it. Any other caller is refused until it is let go."""
+
+    def __init__(self, s: Setup, who: str):
+        self.setup, self.who, self._fh = s, who, None
+
+    def __enter__(self) -> "Hold":
+        s = self.setup
+        s.base.mkdir(parents=True, exist_ok=True)
+        self._fh = open(s.path("hold.lock"), "a+")
+        try:
+            fcntl.flock(self._fh, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except OSError:
+            self._fh.close()
+            self._fh = None
+            h = _held(s) or {}
+            raise Refused(f"{s.folder.key} is already held by {h.get('held_by', 'another caller')} "
+                          f"since {h.get('since')}") from None
+        s.path("hold.json").write_text(json.dumps({"held_by": self.who, "since": _now().isoformat()}))
+        return self
+
+    def __exit__(self, *exc) -> None:
+        try:
+            self.setup.path("hold.json").unlink()
+        except OSError:
+            pass
+        fcntl.flock(self._fh, fcntl.LOCK_UN)
+        self._fh.close()
+        self._fh = None
+
+
+def hold(s: Setup, who: str) -> Hold:
+    """Hold one folder, as a context manager. While it is held, `run`, `plan` and `baseline` refuse
+    for every caller that does not pass the hold, and `status` says who holds it and since when. The
+    hold is a lock of the holding process, so it ends with that process, and it is not a state of the
+    folder: holding one never changes what a run would do. The reason for it: a caller that must read
+    `ready`, change the folder on this side and read again, without a run between, holds it across
+    those steps."""
+    return Hold(s, who)
+
+
+def _not_held_by_another(s: Setup, h: Hold | None) -> None:
+    held = _held(s)
+    if held is not None and not (h is not None and h.setup.base == s.base and h._fh is not None):
+        raise Refused(f"{s.folder.key} is held by {held.get('held_by')} since {held.get('since')}, "
+                      "so nothing runs or is planned for it until it is let go")
+
+
 @contextmanager
 def _locked(s: Setup):
     """One run at a time per folder. A second caller is refused at once rather than queued."""
@@ -342,6 +408,13 @@ def _filter_change(old: list[str], new: list[str]) -> dict:
     return {"added": [l for l in new if l not in old], "removed": [l for l in old if l not in new]}
 
 
+def listing(setups: dict) -> list[dict]:
+    """The status of every setup, sorted by folder, each with its local path and remote folder. A caller
+    that must find the two-way root holding a folder, a root inside it, or the folder as a root reads
+    this and compares the paths."""
+    return [status(setups[k]) for k in sorted(setups)]
+
+
 def status(s: Setup) -> dict:
     """Where one folder stands, without running rclone.
 
@@ -360,7 +433,7 @@ def status(s: Setup) -> dict:
         kind = "filters_changed"
     else:
         kind = "ready"
-    out = {"folder": s.folder.key, "state": kind, "local": str(s.folder.local), "remote": s.folder.remote,
+    out = {"folder": s.folder.key, "state": kind, "held": _held(s), "local": str(s.folder.local), "remote": s.folder.remote,
            "filters_md5": cur, "baseline": base, "last_run": st.get("last_run"),
            "plan": ({k: v for k, v in st["plan"].items() if k != "filters_lines"} if st.get("plan") else None)}
     if kind == "filters_changed":
@@ -368,7 +441,7 @@ def status(s: Setup) -> dict:
     return out
 
 
-def plan(s: Setup, *, resync: bool = False) -> dict:
+def plan(s: Setup, *, resync: bool = False, hold: Hold | None = None) -> dict:
     """Run a dry run for the folder and keep what it says. Nothing moves.
 
     A folder with no baseline gets a `baseline` plan, and so does one asked for with `resync=True`
@@ -376,6 +449,7 @@ def plan(s: Setup, *, resync: bool = False) -> dict:
     of kind `run`. The result holds the plan's id, how many files and bytes would move each way, what
     would be deleted on each side, the free disk against what would come down, and `fits`."""
     f = s.folder
+    _not_held_by_another(s, hold)
     if state_name_length(f) > NAME_ROOM:
         raise Refused(f"{f.key}: the two folders' paths are too long for bisync's state files "
                       f"({state_name_length(f)} of {NAME_ROOM} characters). Sync a folder with a shorter path")
@@ -440,12 +514,13 @@ def _taken_plan(s: Setup, st: dict, accept: str, kinds: tuple[str, ...]) -> dict
     return p
 
 
-def baseline(s: Setup, accept: str) -> dict:
+def baseline(s: Setup, accept: str, *, hold: Hold | None = None) -> dict:
     """Make the folder's first state (kind `baseline`) or take a changed filter list in (kind `resync`),
     for the plan a person said yes to. This is the one place a `--resync` runs. It copies both ways and
     deletes nothing: where a file differs the newer one wins, and the local older copy goes to the
     folder of removed files."""
     f = s.folder
+    _not_held_by_another(s, hold)
     with _locked(s):
         st = _read_state(s)
         p = _taken_plan(s, st, accept, ("baseline", "resync"))
@@ -471,7 +546,7 @@ def baseline(s: Setup, accept: str) -> dict:
                 "detail": _error_tail(r.stderr), **{k: v for k, v in done.items() if k not in ("why",)}}
 
 
-def run(s: Setup, *, dry_first: bool = True) -> dict:
+def run(s: Setup, *, dry_first: bool = True, hold: Hold | None = None) -> dict:
     """One ordinary two-way run for a folder with a baseline.
 
     It is refused (never run) when there is no baseline, when the filter list differs from the
@@ -480,6 +555,10 @@ def run(s: Setup, *, dry_first: bool = True) -> dict:
     fit the free disk. rclone itself stops above --max-delete and when a marker is missing on the
     remote, and the answer says which."""
     f = s.folder
+    held = _held(s)
+    if held is not None and not (hold is not None and hold.setup.base == s.base and hold._fh is not None):
+        return {"outcome": "refused", "why": "held",
+                "detail": f"{f.key} is held by {held.get('held_by')} since {held.get('since')}"}
     with _locked(s):
         st = _read_state(s)
         base = st.get("baseline")

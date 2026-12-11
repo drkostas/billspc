@@ -95,7 +95,11 @@ max_delete = 10             # a share of the files, at most 50
 keep_free = "10%"           # a share of the disk that stays free
 ```
 
-The same functions are in `billspc.twoway` (`status`, `plan`, `baseline`, `run`), and each answers with plain dictionaries.
+`billspc twoway list` gives the status of every folder that has a `remote_path`, each with its local path and remote folder, so a caller can find the root that holds a folder, a root inside it, or the folder as a root.
+
+A caller that has to read `ready`, change the folder on this side and read again, with no run in between, holds the folder: `with twoway.hold(setup, "who") as h:`, and passes `hold=h` to `plan`, `baseline` and `run`. Every other caller is refused (`run` answers `refused` with the word `held`) and `status` says who holds it and since when. The hold is a lock of the holding process, so it ends with that process, and it never changes what a run would do.
+
+The same functions are in `billspc.twoway` (`listing`, `status`, `plan`, `baseline`, `run`, `hold`), and each answers with plain dictionaries.
 
 ## Use it from Python
 

@@ -106,6 +106,10 @@ class Config:
                                  filters=self.filters(key), max_delete=f.max_delete, keep_free=f.keep_free),
             state_dir=self.state_dir, config=r.config, password_command=r.password_command)
 
+    def twoway_setups(self) -> dict:
+        """The setup of every folder that syncs both ways (one with a `remote_path`), by key."""
+        return {k: self.twoway(k) for k, f in self.folders.items() if f.remote and f.remote_path}
+
     def apply(self) -> None:
         """Hand the rclone settings to the rclone module. A check's report goes in the state folder."""
         rclone.BINARY = self.rclone_binary or rclone.BINARY

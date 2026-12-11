@@ -86,6 +86,12 @@ def cmd_insync(cfg, args) -> int:
 
 def cmd_twoway(cfg, args) -> int:
     """Plan, accept and run the guarded two-way sync of one folder. The answer is JSON."""
+    if args.action == "list":
+        print(json.dumps(twoway.listing(cfg.twoway_setups()), indent=1, default=str))
+        return 0
+    if not args.folder:
+        print(f"{args.action} needs a folder", file=sys.stderr)
+        return 2
     setup = cfg.twoway(args.folder)
     if args.action == "status":
         out = twoway.status(setup)
@@ -190,8 +196,8 @@ def main(argv: list[str] | None = None) -> int:
     s.set_defaults(fn=cmd_insync, no_config=True)
 
     s = sub.add_parser("twoway", help="sync one folder both ways, behind a dry run, a marker file and a delete limit")
-    s.add_argument("action", choices=("status", "plan", "accept", "run"))
-    s.add_argument("folder")
+    s.add_argument("action", choices=("list", "status", "plan", "accept", "run"))
+    s.add_argument("folder", nargs="?", help="the folder's key in the config (not for list)")
     s.add_argument("--resync", action="store_true", help="plan: take a changed filter list in (a resync, which only copies)")
     s.add_argument("--plan-id", help="accept: the id of the plan a person said yes to")
     s.add_argument("--no-dry-run", action="store_true", help="run: skip the dry run that comes first")

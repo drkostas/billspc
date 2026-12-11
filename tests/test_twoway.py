@@ -340,3 +340,55 @@ remote = "gd"
     assert cli.main(["--config", str(toml), "twoway", "status", "docs"]) == 0
     assert '"state": "new"' in capsys.readouterr().out
     assert cli.main(["--config", str(toml), "twoway", "accept", "docs"]) == 2
+
+
+def test_a_hold_stops_every_other_caller_and_lets_the_holder_work(bench):
+    s = started(bench, n_local=10)
+    assert twoway.status(s)["held"] is None
+    with twoway.hold(s, "offload") as h:
+        st = twoway.status(s)
+        assert st["held"]["held_by"] == "offload" and st["held"]["since"]
+        bench.put(bench.local, "x.txt", "x")
+        assert twoway.run(s)["why"] == "held"
+        with pytest.raises(Refused, match="held by offload"):
+            twoway.plan(s)
+        with pytest.raises(Refused, match="held by offload"):
+            twoway.baseline(s, "0" * 16)
+        with pytest.raises(Refused, match="already held by offload"):
+            twoway.hold(s, "other").__enter__()
+        p = twoway.plan(s, hold=h)
+        assert p["up"]["sample"] == ["x.txt"]
+        assert twoway.run(s, hold=h)["outcome"] == "done"
+    assert twoway.status(s)["held"] is None
+    assert twoway.run(s)["outcome"] == "done"
+
+
+def test_a_hold_is_the_holders_process_and_changes_nothing_about_state(bench):
+    s = started(bench)
+    before = twoway.status(s)["state"]
+    with twoway.hold(s, "offload"):
+        assert twoway.status(s)["state"] == before == "ready"
+    # a folder beside it is not held
+    other = Bench(bench.tmp, key="photos")
+    o = started(other, n_local=3)
+    with twoway.hold(s, "offload"):
+        assert twoway.run(o)["outcome"] == "done"
+
+
+def test_the_hold_is_not_left_behind_by_a_holder_that_ends(bench):
+    s = started(bench)
+    h = twoway.hold(s, "offload")
+    h.__enter__()
+    assert twoway.run(s)["why"] == "held"
+    h._fh.close()  # what the end of a process does: the lock goes with it
+    assert twoway.status(s)["held"] is None
+    assert twoway.run(s)["outcome"] == "done"
+
+
+def test_the_listing_gives_every_two_way_folder_with_its_paths(bench, tmp_path):
+    a = started(bench, n_local=2)
+    other = Bench(tmp_path, key="photos")
+    b = started(other, n_local=2)
+    rows = twoway.listing({"docs": a, "photos": b})
+    assert [r["folder"] for r in rows] == ["docs", "photos"]
+    assert rows[0]["local"] == str(bench.local) and rows[0]["remote"] == "gd:docs" and rows[1]["state"] == "ready"
