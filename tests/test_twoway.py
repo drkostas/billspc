@@ -606,3 +606,40 @@ def test_a_lock_whose_id_now_belongs_to_another_pairs_rclone_is_cleared(bench, t
     finally:
         proc.send_signal(signal.SIGKILL)
         proc.wait()
+
+
+def test_a_work_folder_with_a_space_in_its_path_keeps_its_live_rclones_lock(tmp_path, monkeypatch):
+    """The state folder of a real setup sits under a name such as "Application Support". ps prints the
+    arguments joined by spaces, so a match that splits the line into words never finds such a folder, and
+    a live run's lock would be read as dead and removed, which lets a second run start beside it."""
+    import signal
+    root = tmp_path / "Application Support" / "my sync"
+    root.mkdir(parents=True)
+    monkeypatch.setattr(rclone, "TWOWAY_DIR", root / "state" / "twoway")
+    monkeypatch.setattr(rclone, "PATH", "/usr/bin:/bin")
+    b = Bench(root)
+    s = started(b, n_local=4)
+    assert " " in str(s.path("work"))
+    for i in range(4000):
+        b.put(b.local, f"many/f{i:04}.txt", f"{i}")
+    proc = rclone.popen(twoway._args(s, filters_file=s.path("filters.txt"), backup=s.path("removed") / "live"),
+                        config=s.config, password_command=s.password_command, env=s.env)
+    try:
+        for _ in range(5000):
+            if any(_lock_data(l).get("PID") for l in (s.base / "work").glob("*.lck")) or proc.poll() is not None:
+                break
+            time.sleep(0.001)
+        assert proc.poll() is None
+        proc.send_signal(signal.SIGSTOP)
+        assert twoway._runs_this_pair(proc.pid, s.path("work"))
+        # near misses: a folder that is this one plus a suffix, or this one cut short, is another pair's
+        assert not twoway._runs_this_pair(proc.pid, Path(str(s.path("work")) + "2"))
+        assert not twoway._runs_this_pair(proc.pid, Path(str(s.path("work"))[:-1]))
+        assert not twoway._runs_this_pair(proc.pid, s.path("work").parent / "other work")
+        assert twoway.clear_dead_locks(s) == [] and list((s.base / "work").glob("*.lck"))
+        out = twoway.run(s, dry_first=False)
+        assert out["outcome"] != "done" and out["why"] == "locked", out
+    finally:
+        proc.send_signal(signal.SIGKILL)
+        proc.wait()
+    assert twoway.run(s, dry_first=False)["outcome"] == "done"

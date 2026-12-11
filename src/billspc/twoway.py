@@ -393,7 +393,10 @@ def _runs_this_pair(pid: int, workdir: Path) -> bool:
     out = subprocess.run(["/bin/ps", "-ww", "-p", str(pid), "-o", "command="], capture_output=True, text=True,
                          timeout=10)
     line = out.stdout.strip()
-    return "rclone" in os.path.basename(line.split(" ", 1)[0]) and f"--workdir={workdir}" in line.split()
+    # ps joins the arguments with spaces, so the folder is matched as text between the spaces that
+    # surround it. Splitting the line would cut a folder whose path holds a space (such as
+    # "Application Support") into pieces that never match, and a live run's lock would read as dead
+    return "rclone" in os.path.basename(line.split(" ", 1)[0]) and f" --workdir={workdir} " in f" {line} "
 
 
 def clear_dead_locks(s: Setup) -> list[str]:
