@@ -6,9 +6,11 @@ held to what the real run then did, and every safeguard is shown stopping the ru
 a near miss that is let through (a delete just under the limit, a filter change that adds nothing)."""
 from __future__ import annotations
 
+import json
 import os
 import shutil
 import tempfile
+import time
 from pathlib import Path
 
 import pytest
@@ -280,13 +282,63 @@ def test_a_folder_with_no_baseline_does_not_run(bench):
     assert twoway.run(s)["why"] == "no_baseline"
 
 
-def test_a_run_cut_off_before_it_ended_says_so(bench):
+def test_a_run_cut_off_before_it_ended_is_picked_up_by_the_next_run(bench):
     s = started(bench)
+    bench.put(bench.local, "after.txt", "x")
     st = twoway._read_state(s)
-    st["running"] = {"since": "2026-01-01T00:00:00+00:00"}
+    st["running"] = {"since": "2026-01-01T00:00:00+00:00"}  # what a run killed after it began leaves
     twoway._write_state(s, st)
     assert twoway.status(s)["state"] == "interrupted"
-    assert twoway.run(s)["why"] == "interrupted"
+    out = twoway.run(s)
+    assert out["outcome"] == "done", out
+    assert out["recovered"] == "2026-01-01T00:00:00+00:00"
+    assert (bench.remote / "after.txt").exists()
+    after = twoway.status(s)
+    assert after["state"] == "ready" and after["last_run"]["recovered"] == "2026-01-01T00:00:00+00:00"
+    assert "recovered" not in twoway.run(s)
+
+
+def test_a_run_cut_off_for_real_is_recovered_by_the_next_one(bench):
+    """A run killed while rclone works leaves its entry behind, and the next run finishes the job."""
+    import signal
+    import subprocess
+    import sys
+    s = started(bench, n_local=30)
+    for i in range(30):
+        bench.put(bench.local, f"big{i:02}.bin", "x" * 200_000)
+    attrs = {"tmp": str(bench.tmp), "state": str(bench.state), "remote_dir": str(bench.remote_dir),
+             "conf": str(bench.conf), "pw": bench.pw, "local": str(bench.local), "key": bench.key}
+    code = (
+        "import sys, json; sys.path[:0] = [%r, %r]\n"
+        "from pathlib import Path\n"
+        "from billspc import rclone, twoway\n"
+        "import test_twoway as T\n"
+        "a = json.loads(%r)\n"
+        "rclone.TWOWAY_DIR = Path(a['state']) / 'twoway'\n"
+        "b = T.Bench.__new__(T.Bench)\n"
+        "b.tmp, b.state, b.remote_dir, b.conf = (Path(a[k]) for k in ('tmp', 'state', 'remote_dir', 'conf'))\n"
+        "b.pw, b.local, b.key, b.ignore = a['pw'], Path(a['local']), a['key'], []\n"
+        "twoway.run(b.setup(), dry_first=False)\n"
+    ) % (str(Path(__file__).parent), str(Path(__file__).parents[1] / "src"), json.dumps(attrs))
+    child = subprocess.Popen([sys.executable, "-c", code])
+    for _ in range(200):
+        if twoway._read_state(s).get("running"):
+            break
+        time.sleep(0.02)
+    child.send_signal(signal.SIGKILL)
+    child.wait()
+    assert twoway._read_state(s).get("running"), "the run ended before it could be cut off"
+    out = twoway.run(s)
+    assert out["outcome"] == "done" and out["recovered"], out
+    assert files(bench.remote) >= {f"big{i:02}.bin" for i in range(30)}
+
+
+def test_the_marker_is_never_placed_again_once_a_folder_has_a_baseline(bench):
+    s = started(bench)
+    (bench.local / rclone.MARKER).unlink()
+    with pytest.raises(Refused, match="never placed again"):
+        twoway.place_marker(s)
+    assert rclone.MARKER not in files(bench.local)
 
 
 def test_the_trash_is_on_and_gdocs_are_skipped_in_the_line_that_runs(bench):

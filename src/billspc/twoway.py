@@ -380,6 +380,9 @@ def place_marker(s: Setup) -> dict:
     exist (it is never created here, so an unplugged disk stops the first run), and a marker that is
     already on a side is never written over."""
     f = s.folder
+    if _read_state(s).get("baseline") is not None:
+        raise Refused(f"{f.key} has a baseline, so its marker is never placed again: a side that lost "
+                      "its marker may be empty, and a marker put back would hide that")
     if not f.local.is_dir():
         raise Refused(f"{f.local} is not a folder here: it is not created, so a disk that is not "
                       "plugged in stops the first run")
@@ -517,8 +520,8 @@ def _taken_plan(s: Setup, st: dict, accept: str, kinds: tuple[str, ...]) -> dict
 def baseline(s: Setup, accept: str, *, hold: Hold | None = None) -> dict:
     """Make the folder's first state (kind `baseline`) or take a changed filter list in (kind `resync`),
     for the plan a person said yes to. This is the one place a `--resync` runs. It copies both ways and
-    deletes nothing: where a file differs the newer one wins, and the local older copy goes to the
-    folder of removed files."""
+    deletes nothing: where a file differs the newer one wins. An older local copy goes to the folder
+    of removed files, and an older remote copy is overwritten and kept only as the remote's earlier version."""
     f = s.folder
     _not_held_by_another(s, hold)
     with _locked(s):
@@ -565,9 +568,10 @@ def run(s: Setup, *, dry_first: bool = True, hold: Hold | None = None) -> dict:
         refuse = lambda word, text: {"outcome": "refused", "why": word, "detail": text}  # noqa: E731
         if base is None:
             return refuse("no_baseline", f"{f.key} has no baseline: plan and accept one first")
-        if st.get("running"):
-            return refuse("interrupted", f"a run of {f.key} began at {st['running']['since']} and did not end; "
-                                         "the next run recovers by itself, so run again after reading status")
+        # a "running" entry found under the folder's lock can only be a run that was cut off, because
+        # the lock goes with its process. rclone's --recover (always on) takes up where it stopped, so
+        # this run goes ahead and says which one it recovered. status reads interrupted until it ends
+        recovered = (st.get("running") or {}).get("since")
         lines = filter_lines(f)
         if base["filters_md5"] != filters_md5(lines):
             return {**refuse("filters_changed", f"{f.key}: the filter list changed since the baseline; a "
@@ -595,6 +599,8 @@ def run(s: Setup, *, dry_first: bool = True, hold: Hold | None = None) -> dict:
         st.pop("running", None)
         done = {"at": _now().isoformat(), "rc": r.returncode, "why": word,
                 **summary(read_moves(log, str(f.local), f.remote))}
+        if recovered:
+            done["recovered"] = recovered
         st["last_run"] = done
         _write_state(s, st)
         return {"outcome": "done" if r.returncode == 0 else "failed", "why": word,

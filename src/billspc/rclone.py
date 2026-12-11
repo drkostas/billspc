@@ -374,8 +374,11 @@ def check_bisync(rest: list[str], words: list[str]) -> None:
       interruption flags (--recover, --resilient) on
     - the filters file, the state folder and the folder for what the run removes from the local side
       (--backup-dir1) all inside TWOWAY_DIR, and the removed files never inside the synced folder
-    - --resync only with --resync-mode=newer, so a conflict keeps the newer file and puts the
-      other in the removed-files folder rather than choosing the local or the remote side blindly
+    - --resync only with --resync-mode=newer, so a conflict keeps the newer file rather than choosing the
+      local or the remote side blindly. When the local copy is the older one it is moved into the
+      removed-files folder (--backup-dir1). When the remote copy is the older one it is overwritten in
+      place, and the remote keeps it only as an earlier version of that file, not in the trash and not
+      in any folder of ours
     - every flag with a value written with its `=`, so no value can be read as a folder"""
     flags = {a.split("=", 1)[0]: (a.split("=", 1)[1] if "=" in a else None)
              for a in rest if a.startswith("--")}
@@ -405,7 +408,8 @@ def check_bisync(rest: list[str], words: list[str]) -> None:
     if ("--resync" in flags) != ("--resync-mode" in flags) or (
             "--resync" in flags and flags["--resync-mode"] != "newer"):
         raise Refused("rclone bisync --resync runs with --resync-mode=newer and not otherwise: a conflict "
-                      "keeps the newer file, and the other goes to the removed-files folder")
+                      "keeps the newer file (an older local copy goes to the removed-files folder, an older remote one "
+                      "stays only as the remote's earlier version)")
     if len(words) != 2:
         raise Refused("rclone bisync takes one local folder and one folder of a remote, and nothing else: "
                       f"{' '.join(words)[:80] or 'no folders'}")
