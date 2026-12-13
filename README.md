@@ -38,6 +38,7 @@ To leave Insync, quit Insync first, then
 ```bash
 billspc insync schema                   # tables and columns, never a row
 billspc insync rules --out ~/.config/billspc/ignore.txt
+billspc insync gone                     # synced files gone from this computer, which a restarted Insync may delete in the cloud
 ```
 
 and set `ignore_file` for the folder.

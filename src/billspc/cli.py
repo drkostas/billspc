@@ -73,6 +73,18 @@ def cmd_insync(cfg, args) -> int:
             return 1
         return 1 if insync.show(picked, root=root) else 0
     picked = [Path(a) for a in args.db] or insync.account_databases(root)
+    if args.what == "gone":
+        found = 0
+        for db in picked:
+            g = insync.synced_gone(db)
+            found += len(g.gone)
+            print(f"{db.name}: {g.root or 'no local folder named'}, {g.synced} synced file(s), "
+                  f"{len(g.gone)} gone from this computer ({g.gone_bytes} bytes), {g.unplaced} not placed")
+            for item in g.gone[:args.show]:
+                print(f"  {item.path}  {item.size}")
+            if len(g.gone) > args.show:
+                print(f"  and {len(g.gone) - args.show} more")
+        return 1 if found else 0
     lines: list[str] = []
     for db in picked:
         lines += insync.ignore_rules(db)
@@ -164,11 +176,13 @@ def main(argv: list[str] | None = None) -> int:
     s.add_argument("--background", action="store_true", help="run the walk at background priority")
     s.set_defaults(fn=cmd_scan)
 
-    s = sub.add_parser("insync", help="read an Insync setup: its schema, or its ignore rules (needs no config)")
-    s.add_argument("what", choices=("schema", "rules"))
+    s = sub.add_parser("insync", help="read an Insync setup: its schema, its ignore rules, or the synced files "
+                                      "gone from this computer (needs no config)")
+    s.add_argument("what", choices=("schema", "rules", "gone"))
     s.add_argument("db", nargs="*", help="database files (default every one under the data folder)")
     s.add_argument("--root", help=f"Insync's data folder (default {insync.DATA_DIR})")
     s.add_argument("--out", help="write the rules to this file")
+    s.add_argument("--show", type=int, default=20, help="gone: how many paths to print for each database")
     s.set_defaults(fn=cmd_insync, no_config=True)
 
     s = sub.add_parser("consent", help="run Google's consent for a remote and check whose token it gave")
