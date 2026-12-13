@@ -38,3 +38,10 @@ remote = "gdrive"
 # include = ["Documents", "Projects"]
 # paths from the folder's top that are never copied, besides the built-in list
 # never = ["Projects/app/live.db"]
+
+# To sync a folder both ways (billspc twoway), give it a folder of the remote. The root is refused.
+# remote_path = "Drive"
+# a share of the files a run may delete, at most 50
+# max_delete = 10
+# a share of the disk that must stay free after what a plan would download
+# keep_free = "10%"

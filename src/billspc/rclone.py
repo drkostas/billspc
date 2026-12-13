@@ -11,10 +11,12 @@ What is allowed:
 - uploading: `copy` of a listed set (`--files-from`), from an absolute local folder to a remote
 - the consent's own config steps: `config create`, `config delete`, `config reconnect`,
   `config encryption set` and `config encryption check`
+- `bisync` of one local folder with one folder of a remote, only with every safeguard `BISYNC_REQUIRED`
+  lists and only inside `TWOWAY_DIR` (see `check_bisync`)
 - `dedupe` in the two modes that never choose between two different files (`list`, `skip`)
 - the account check's probe file: `touch` and `deletefile` of that one file, by its exact name
 
-Everything else is refused because it is not listed (`sync`, `bisync`, `move`, `delete`, `purge`,
+Everything else is refused because it is not listed (`sync`, `move`, `delete`, `purge`,
 `rmdirs`, `cleanup`, `mount`, `serve`, `config show`, `config dump`, `config disconnect`, ...).
 The read only share of billspc.share is the one server billspc starts. It is not a line anybody
 types, so it is not in this list: that module builds it from checked values.
@@ -74,7 +76,7 @@ PROBE_PREFIX = ".billspc-account-check-"
 REPORT_DIR: Union[Path, Callable[[], Path], None] = None
 
 #: the subcommands rclone may be run with, as the words a command line starts with
-ALLOWED = {"version", "about", "lsjson", "check", "listremotes", "copy", "touch", "deletefile", "dedupe",
+ALLOWED = {"version", "about", "lsjson", "check", "listremotes", "copy", "bisync", "touch", "deletefile", "dedupe",
            "config create", "config delete", "config reconnect", "config redacted",
            "config encryption set", "config encryption check"}
 #: flags refused wherever they appear, as `--flag` or `--flag=value`
@@ -86,6 +88,40 @@ NEVER_FLAGS = ("--delete-before", "--delete-during", "--delete-after", "--delete
                "--drive-root-folder-id", "--drive-service-account-file",
                "--drive-service-account-credentials", "--drive-impersonate", "--drive-auth-url",
                "--drive-token-url", "--rc", "--rc-addr", "--ask-password")
+#: the two flags `bisync` may carry although they are refused everywhere else. --max-delete is a share
+#: of the files in bisync, and must be given; --resync copies only, and is asked for by name
+BISYNC_ALLOWS = ("--max-delete", "--resync")
+#: the file that must be found on both sides before a two-way run starts. It is rclone's
+#: --check-access test file, so a side that is empty or not plugged in stops the run
+MARKER = ".billspc-marker"
+#: the most --max-delete may allow, as a share of the files (bisync reads it so, not as a count)
+MAX_DELETE_PERCENT = 50
+#: where a two-way run may write its own state, its filters copy and what it removes from the local
+#: side. A path, or a function that returns one at the moment of asking. None refuses every bisync
+TWOWAY_DIR: Union[Path, Callable[[], Path], None] = None
+#: what every bisync line must carry, each exactly as written
+BISYNC_REQUIRED = ("--check-access", f"--check-filename={MARKER}", "--recover", "--resilient",
+                   "--track-renames", "--drive-use-trash=true", "--drive-skip-gdocs",
+                   "--drive-skip-shortcuts")
+#: and these with a value of their own, checked one by one
+BISYNC_VALUED_REQUIRED = ("--max-delete", "--max-lock", "--filters-file", "--workdir", "--backup-dir1")
+#: the shortest --max-lock rclone takes, in seconds, and the longest this module allows. bisync leaves
+#: a lock file in its workdir while it runs. A run cut off leaves it, and without --max-lock it blocks
+#: every later run of the same two folders until someone deletes it by hand. The limit is read from the
+#: lock by the LATER run but set by the run that LEFT it, so every run must carry it, the first too
+MAX_LOCK_MIN_S = 120
+MAX_LOCK_MAX_S = 24 * 3600
+#: the long flags a bisync may carry
+BISYNC_FLAGS = tuple(sorted({f.split("=", 1)[0] for f in BISYNC_REQUIRED} | set(BISYNC_VALUED_REQUIRED))) + ("--resync", "--resync-mode", "--dry-run", "--use-json-log", "--verbose", "--log-level",
+                 "--stats", "--transfers", "--checkers", "--tpslimit", "--tpslimit-burst", "--bwlimit",
+                 "--drive-pacer-min-sleep", "--drive-pacer-burst", "--drive-chunk-size",
+                 "--drive-upload-cutoff", "--max-duration")
+#: the bisync flags that take a value, which must be written with its `=`
+BISYNC_VALUED = ("--check-filename", "--max-delete", "--max-lock", "--filters-file", "--workdir", "--backup-dir1",
+                 "--resync-mode", "--log-level", "--stats", "--transfers", "--checkers", "--tpslimit",
+                 "--tpslimit-burst", "--bwlimit", "--drive-pacer-min-sleep", "--drive-pacer-burst",
+                 "--drive-chunk-size", "--drive-upload-cutoff", "--max-duration")
+BISYNC_SHORT = ("v", "n")
 #: short flags refused in any group (-L follows links, -l copies them)
 NEVER_SHORT = ("L", "l")
 #: what --log-level may say. DEBUG prints requests and their tokens
@@ -125,6 +161,7 @@ FLAGS = {
     "check": ("--files-from-raw", "--one-way", "--combined", "--drive-skip-gdocs",
               "--drive-skip-shortcuts", "--use-json-log"),
     "copy": COPY_FLAGS,
+    "bisync": BISYNC_FLAGS,
     "dedupe": ("--dedupe-mode", "--dry-run", "--drive-use-trash", "--use-json-log", "--log-level",
                "--verbose", "--max-depth"),
     "config create": ("--non-interactive", "--no-output"),
@@ -132,7 +169,7 @@ FLAGS = {
     "config encryption set": (), "config encryption check": (),
 }
 #: and the short ones: a listing's -R (--recursive), and a copy's own
-SHORT = {"lsjson": ("R",), "copy": COPY_SHORT}
+SHORT = {"lsjson": ("R",), "copy": COPY_SHORT, "bisync": BISYNC_SHORT}
 #: dedupe modes that never delete one of two different files. `list` changes nothing. `skip` merges
 #: folders of one name and sends an exact duplicate (same path, same content) to the trash
 DEDUPE_MODES = ("list", "skip")
@@ -225,9 +262,10 @@ def check(args: list[str]) -> None:
     rest = args[len(head.split()):]
     words = [a for a in rest if not a.startswith("-")]
     verbose = 0
+    never = tuple(f for f in NEVER_FLAGS if head != "bisync" or f not in BISYNC_ALLOWS)
     for i, a in enumerate(rest):
         flag = a.split("=", 1)[0]
-        if flag in NEVER_FLAGS or flag.startswith("--dump"):
+        if flag in never or flag.startswith("--dump"):
             raise Refused(f"rclone flag {flag} is refused: it can lose data or print a secret")
         letters = _short_letters(a)
         if head == "copy" and a.startswith("-") and (
@@ -308,8 +346,114 @@ def check(args: list[str]) -> None:
             if key in NEVER_KEYS or (key == "use_trash" and value not in TRUE):
                 raise Refused(f"rclone config create may not set {key}: it points the remote "
                               "elsewhere or deletes past Drive's trash")
+    if head == "bisync":
+        check_bisync(rest, words)
     if head == "copy" and not any(a.startswith("--files-from") for a in rest):
         raise Refused("rclone copy runs only with --files-from, so it copies a listed set")
+
+
+_GO_DURATION = re.compile(r"(\d+)(h|m|s)")
+
+
+def go_seconds(text: str) -> int | None:
+    """A Go duration such as 2m, 90s or 1h30m, in whole seconds, or None when it is not one."""
+    if not re.fullmatch(r"(?:\d+(?:h|m|s))+", text or ""):
+        return None
+    return sum(int(n) * {"h": 3600, "m": 60, "s": 1}[u] for n, u in _GO_DURATION.findall(text))
+
+
+def _twoway_dir() -> Path | None:
+    d = TWOWAY_DIR() if callable(TWOWAY_DIR) else TWOWAY_DIR
+    return Path(d) if d else None
+
+
+def _inside(target: str, folder: Path) -> bool:
+    """Whether an absolute path lies inside a folder, written out without `..` or a link's help."""
+    if not target.startswith("/"):
+        return False
+    p = Path(os.path.normpath(target))
+    f = Path(os.path.normpath(str(folder)))
+    return p != f and p.is_relative_to(f)
+
+
+def check_bisync(rest: list[str], words: list[str]) -> None:
+    """Raise Refused unless a bisync line is the guarded two-way run and nothing else.
+
+    One wrong two-way command can empty a Drive (the reason bisync was left out of the allowlist
+    at first), so a line passes only with every safeguard on and every path where it belongs:
+
+    - one absolute local folder and one folder of a named remote, never a remote's root
+    - the marker file test on both sides (--check-access with MARKER), so an empty or missing side
+      stops the run instead of reading as everything deleted
+    - --max-delete as a share of the files, between 1 and MAX_DELETE_PERCENT, and never --force
+    - renames followed, Drive's trash on, Google documents and shortcuts left alone, and the
+      interruption flags (--recover, --resilient) on, with --max-lock so rclone's own lock file of a
+      run that was cut off expires (2m to 24h)
+    - the filters file, the state folder and the folder for what the run removes from the local side
+      (--backup-dir1) all inside TWOWAY_DIR, and the removed files never inside the synced folder
+    - --resync only with --resync-mode=newer, so a conflict keeps the newer file rather than choosing the
+      local or the remote side blindly. When the local copy is the older one it is moved into the
+      removed-files folder (--backup-dir1). When the remote copy is the older one it is overwritten in
+      place, and the remote keeps it only as an earlier version of that file, not in the trash and not
+      in any folder of ours
+    - every flag with a value written with its `=`, so no value can be read as a folder"""
+    flags = {a.split("=", 1)[0]: (a.split("=", 1)[1] if "=" in a else None)
+             for a in rest if a.startswith("--")}
+    bare = [a for a in rest if a.startswith("--") and "=" not in a and a.split("=", 1)[0] in BISYNC_VALUED]
+    if bare:
+        raise Refused(f"rclone bisync takes {bare[0]} with its `=` (as {bare[0]}=value), so a value is never "
+                      "read as a folder")
+    if any(a.startswith("-") and not a.startswith("--") and len(a) > 1 and "=" in a for a in rest):
+        raise Refused("rclone bisync takes no short flag with a value")
+    for f in BISYNC_REQUIRED:
+        name = f.split("=", 1)[0]
+        if not any(a == f for a in rest):
+            raise Refused(f"rclone bisync runs only with {f}: it is one of the safeguards that keep a two-way "
+                          "run from emptying a side")
+        if sum(1 for a in rest if a.split("=", 1)[0] == name) != 1:
+            raise Refused(f"rclone bisync takes {name} once")
+    for name in BISYNC_VALUED_REQUIRED:
+        if sum(1 for a in rest if a.split("=", 1)[0] == name) != 1 or flags.get(name) in (None, ""):
+            raise Refused(f"rclone bisync runs only with {name}=<value> given once")
+    for name in ("--dry-run", "--resync", "--use-json-log"):
+        if name in flags and flags[name] is not None:
+            raise Refused(f"rclone bisync takes {name} bare, never with a value")
+    lock = go_seconds(flags["--max-lock"])
+    if lock is None or not MAX_LOCK_MIN_S <= lock <= MAX_LOCK_MAX_S:
+        raise Refused(f"rclone bisync --max-lock is a duration from 2m to 24h, such as 2m, not "
+                      f"{flags['--max-lock']!r}: a lock left by a cut-off run must expire, and 0 never does")
+    pct = flags["--max-delete"]
+    if not pct.isdigit() or not 1 <= int(pct) <= MAX_DELETE_PERCENT:
+        raise Refused(f"rclone bisync --max-delete is a share of the files between 1 and "
+                      f"{MAX_DELETE_PERCENT}, not {pct!r}")
+    if ("--resync" in flags) != ("--resync-mode" in flags) or (
+            "--resync" in flags and flags["--resync-mode"] != "newer"):
+        raise Refused("rclone bisync --resync runs with --resync-mode=newer and not otherwise: a conflict "
+                      "keeps the newer file (an older local copy goes to the removed-files folder, an older remote one "
+                      "stays only as the remote's earlier version)")
+    if len(words) != 2:
+        raise Refused("rclone bisync takes one local folder and one folder of a remote, and nothing else: "
+                      f"{' '.join(words)[:80] or 'no folders'}")
+    local, remote = words
+    if not local.startswith("/") or _remote_word(local) is not None:
+        raise Refused(f"rclone bisync takes the local folder first, as a full path: {local[:60]}")
+    name, _, sub = remote.partition(":")
+    if _remote_word(remote) is None or not name or not sub.strip("/") or ".." in sub.split("/"):
+        raise Refused("rclone bisync takes a folder of a remote, never the remote's root: "
+                      f"{remote[:60]}")
+    base = _twoway_dir()
+    if base is None:
+        raise Refused("rclone bisync runs only with TWOWAY_DIR set: it is the one place its state, its "
+                      "filters and the files it removes from the local side are kept")
+    for name in ("--filters-file", "--workdir", "--backup-dir1"):
+        if not _inside(flags[name], base):
+            raise Refused(f"rclone bisync {name} must be a full path inside TWOWAY_DIR, not "
+                          f"{flags[name][:60]}")
+    if _inside(flags["--backup-dir1"], Path(local)) or _inside(local, Path(flags["--backup-dir1"])) \
+            or Path(os.path.normpath(flags["--backup-dir1"])) == Path(os.path.normpath(local)):
+        raise Refused("rclone bisync --backup-dir1 may not overlap the synced folder")
+    if _inside(local, base) or Path(os.path.normpath(local)) == Path(os.path.normpath(str(base))):
+        raise Refused("rclone bisync may not sync a folder inside TWOWAY_DIR or TWOWAY_DIR itself")
 
 
 def redacted(cmd: list[str]) -> list[str]:
