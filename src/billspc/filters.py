@@ -200,7 +200,14 @@ def glob_regex(glob: str) -> str:
 @dataclass(frozen=True)
 class GlobRules:
     """A list of ignore patterns, one per line, comments (#) and blank lines left out. A trailing
-    '/' is dropped, so `logs/` matches a file named logs too (the looser reading)."""
+    '/' is dropped, so `logs/` matches a file named logs too (the looser reading). A leading '/' means
+    the top of the synced folder, as in a .gitignore, so `/logs/` matches that one folder.
+    A name with brackets or stars in it is read as a pattern, so one named folder is better left out with
+    a rule of the kind "path", which takes the name as it is written.
+
+    ⛔ A leading '/' was once part of the expression, and no path begins with one, so such a pattern
+    matched nothing, here and in rclone. A folder a person had left out that way still synced, and when it
+    was removed on one side the next run deleted it on the other."""
     rules: tuple[tuple[str, str], ...] = ()
 
     @classmethod
@@ -210,7 +217,10 @@ class GlobRules:
             rule = line.strip()
             if not rule or rule.startswith("#"):
                 continue
-            out.append((rule, glob_regex(rule.rstrip("/"))))
+            glob = rule.rstrip("/")
+            if not glob.strip("/"):
+                raise ValueError(f"the ignore pattern {rule!r} names nothing: '/' alone is the whole folder")
+            out.append((rule, ("^" if glob.startswith("/") else "") + glob_regex(glob.lstrip("/"))))
         return cls(tuple(out))
 
     @classmethod
@@ -230,11 +240,13 @@ class GlobRules:
     def match(self, rel: str) -> str | None:
         """The first pattern that matches this path, or None. A pattern is tried against every run of
         the path's parts, so `logs` matches a folder named logs anywhere, `*.log` any file ending
-        .log, and `*/build/data` that folder under any parent. Case-blind."""
+        .log, and `*/build/data` that folder under any parent. One with a leading '/' is tried against
+        the runs from the top alone. Case-blind."""
         parts = [p for p in rel.split("/") if p]
         runs = ["/".join(parts[i:j]) for i in range(len(parts)) for j in range(i + 1, len(parts) + 1)]
+        top = runs[:len(parts)]
         for rule, rx in self._compiled():
-            if any(rx.fullmatch(r) for r in runs):
+            if any(rx.fullmatch(r) for r in (top if rx.pattern.startswith("^") else runs)):
                 return rule
         return None
 
@@ -242,10 +254,12 @@ class GlobRules:
         """The patterns as rclone filter lines. Each pattern becomes a regular expression block
         ({{ }}) twice: once for a path that ends at a match, once for everything under a match. rclone
         matches an unanchored pattern from any '/' to the end of the path, so the two lines cover
-        every run of parts that match() tries."""
+        every run of parts that match() tries. A pattern from the top gets rclone's own leading '/',
+        which has to stand before the block."""
         out = []
         for _rule, rx in self.rules:
-            out += [f"- {{{{{rx}}}}}", f"- {{{{{rx}}}}}/**"]
+            top, rx = ("/", rx[1:]) if rx.startswith("^") else ("", rx)
+            out += [f"- {top}{{{{{rx}}}}}", f"- {top}{{{{{rx}}}}}/**"]
         return out
 
 
