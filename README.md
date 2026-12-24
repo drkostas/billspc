@@ -89,6 +89,8 @@ A run that is cut off leaves rclone's own lock file, which blocks every later ru
 
 A change to a folder's filters is never silent. `run` refuses with `filters_changed` and lists the lines added and removed. The way forward is `billspc twoway plan docs --resync`, whose numbers include what would come back, and the same explicit accept. The plan counts a renamed file as a copy and a delete, because rclone finds renames while it transfers.
 
+To keep a folder on the remote alone, leave it out of the filters, accept the resync plan, and look that neither list of the last run still names it. Only then remove it here. The lists are `twoway/<folder>/work/*.path1.lst` and `*.path2.lst` in the state folder. While one of them names a file of that folder, the next run reads the removal as a delete and passes it on to the remote, and `--max-delete` stops that only when the folder is a large share of the files.
+
 ```toml
 [folders.docs]
 path = "~/Documents"
