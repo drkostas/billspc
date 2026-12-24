@@ -260,6 +260,28 @@ def test_a_changed_filter_list_is_refused_and_a_resync_is_a_plan_first(bench):
     assert twoway.run(s2)["outcome"] == "done"
 
 
+@pytest.mark.parametrize("pattern", ["/leaves/", "/leaves", "leaves/"])
+def test_a_folder_left_out_and_then_removed_here_stays_on_the_remote(bench, pattern):
+    """A folder that is to stay on the remote alone. It is left out first and removed here after that. Its two files
+    are under the share a run may delete, so nothing but the pattern keeps them. With the leading slash the pattern
+    matched nothing, and the next run deleted both on the remote."""
+    s = started(bench, n_local=30)
+    bench.put(bench.local, "leaves/a.txt", "a")
+    bench.put(bench.local, "leaves/in/b.txt", "b")
+    twoway.run(s)
+    bench.ignore = [pattern]
+    s2 = bench.setup()
+    assert twoway.baseline(s2, twoway.plan(s2, resync=True)["plan_id"])["outcome"] == "done"
+    shutil.rmtree(bench.local / "leaves")
+    for n in range(2):
+        bench.put(bench.local, f"round{n}.txt", "x")
+        out = twoway.run(s2)
+        assert out["outcome"] == "done" and out["delete_remote"]["files"] == 0, out
+        assert f"round{n}.txt" in files(bench.remote)
+    assert {"leaves/a.txt", "leaves/in/b.txt"} <= files(bench.remote)
+    assert not (bench.local / "leaves").exists()
+
+
 def test_a_filter_change_in_one_folder_leaves_another_folder_alone(bench, tmp_path):
     a = started(bench, n_local=5)
     other = Bench(tmp_path, key="photos")

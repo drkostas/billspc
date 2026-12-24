@@ -101,6 +101,25 @@ def test_glob_rules_match():
     assert f.glob_regex("+(a|b)") == "(?:a|b)+" and f.glob_regex("*") == ".*"
 
 
+TOP = ["/leaves/", "/Projects/old", "/*.tmp"]
+
+
+def test_a_pattern_with_a_leading_slash_means_the_top_of_the_folder():
+    """As in a .gitignore. It matched nothing before, so a folder left out that way was still synced."""
+    g = GlobRules.from_lines(TOP)
+    for path, want in (("leaves", "/leaves/"), ("leaves/a.txt", "/leaves/"), ("LEAVES/in/b.txt", "/leaves/"),
+                       ("stays/leaves/a.txt", None), ("leaves2/a.txt", None), ("Projects/old/x", "/Projects/old"),
+                       ("Projects/older/x", None), ("a/Projects/old/x", None), ("x.tmp", "/*.tmp")):
+        assert g.match(path) == want, path
+    assert "- /{{leaves}}" in g.lines() and "- /{{leaves}}/**" in g.lines()
+
+
+@pytest.mark.parametrize("nothing", ["/", "//", " / "])
+def test_a_pattern_that_names_nothing_is_refused(nothing):
+    with pytest.raises(ValueError, match="names nothing"):
+        GlobRules.from_lines(["*.log", nothing])
+
+
 def test_filter_set_excluded_and_includes():
     fs = FilterSet(never=RULES, patterns=GlobRules.from_lines(["*.log"]), include=("Projects/site", "Documents"),
                    folder="main")
@@ -187,3 +206,14 @@ def test_rclone_agrees_with_patterns_and_includes(tmp_path):
         by_matcher = matcher_keeps(tree, fs.excluded)
         assert by_rclone and by_rclone == by_matcher, sorted(set(by_rclone) ^ set(by_matcher))
     assert "Music/song.mp3" not in by_rclone and "Projects/m/Scan06_Left_1.txt" in by_rclone
+
+
+@needs_rclone
+def test_rclone_agrees_with_patterns_from_the_top(tmp_path):
+    tree = tmp_path / "Drive"
+    plant(tree, ["leaves/a.txt", "leaves/in/b.txt", "stays/leaves/c.txt", "stays/d.txt", "leaves2/e.txt",
+                 "Projects/old/f.txt", "Projects/older/g.txt", "h.tmp", "i.txt"])
+    fs = FilterSet(patterns=GlobRules.from_lines(TOP))
+    by_rclone = rclone_keeps(tmp_path, tree, fs.lines())
+    assert by_rclone == ["Projects/older/g.txt", "i.txt", "leaves2/e.txt", "stays/d.txt", "stays/leaves/c.txt"]
+    assert by_rclone == matcher_keeps(tree, fs.excluded)
