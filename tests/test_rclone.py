@@ -167,6 +167,43 @@ def test_refused(report_dir):
     assert all("does not name a remote plainly" in refused(lines[w]) for w in plainly)
 
 
+def trash(report_dir: Path, text: str, *more: str, most: int = 2) -> list[str]:
+    """A `delete` line for a list holding `text`."""
+    report_dir.mkdir(parents=True, exist_ok=True)
+    (report_dir / "gone.txt").write_text(text)
+    return ["delete", "gd:Projects", f"--files-from-raw={report_dir / 'gone.txt'}", f"--max-delete={most}",
+            "--drive-use-trash=true", *more]
+
+
+def test_a_written_list_of_files_goes_to_the_trash(report_dir):
+    assert refused(trash(report_dir, "a/x\nb/[y].txt\n", "--use-json-log", "--dry-run")) is None
+    assert refused(trash(report_dir, "a/x\nb/y ")) is None
+
+
+@pytest.mark.parametrize("text", ["", "\n", "a/x\n\nb\n", "/a/x\n", "a/\n", "../x\n", "a/./x\n", "a//x\n", "a/x\r\n", "a\na\n"])
+def test_a_list_that_does_not_name_files_deletes_nothing(report_dir, text):
+    assert "list" in refused(trash(report_dir, text, most=1))
+
+
+def test_a_delete_without_its_limits_is_refused(report_dir, tmp_path):
+    good = trash(report_dir, "a/x\nb/y\n")
+    for flag in rclone.DELETE_REQUIRED:
+        left = [a for a in good if not a.startswith(flag)]
+        assert "one of each" in refused(left), flag
+        assert "one of each" in refused(good + [next(a for a in good if a.startswith(flag))]), flag
+    assert "--max-delete=3" in refused(trash(report_dir, "a/x\nb/y\n", most=3))
+    assert "--max-delete=0" in refused(trash(report_dir, "a/x\nb/y\n", most=0))
+    assert "past Drive's trash" in refused([a.replace("trash=true", "trash=false") for a in good])
+    assert "with its `=`" in refused(["delete", "gd:Projects", "--files-from-raw", "/l", *good[3:]])
+    assert "one remote path" in refused(["delete", "/home/me/Projects", *good[2:]])
+    assert "one remote path" in refused(["delete", "gd:a", *good[1:]])
+    (tmp_path / "elsewhere.txt").write_text("a/x\nb/y\n")
+    outside = [a if "files-from" not in a else f"--files-from-raw={tmp_path / 'elsewhere.txt'}" for a in good]
+    assert "inside REPORT_DIR" in refused(outside)
+    (report_dir / "gone.txt").unlink()
+    assert "cannot read its list" in refused(good)
+
+
 def test_no_report_dir_refuses_every_report(monkeypatch, tmp_path):
     monkeypatch.setattr(rclone, "REPORT_DIR", None)
     assert refused(["check", "/x", "gd:", "--files-from-raw", "/l", "--combined", str(tmp_path / "r")])
@@ -247,11 +284,12 @@ def test_installed_rclone_is_new_enough():
 
 
 @needs_rclone
-def test_every_listed_flag_is_refused_but_the_chosen_ones():
-    assert set(BASE) == set(rclone.FLAGS) == rclone.ALLOWED
+def test_every_listed_flag_is_refused_but_the_chosen_ones(report_dir):
+    lines = {**BASE, "delete": trash(report_dir, "a/x\nb/y\n")}
+    assert set(lines) == set(rclone.FLAGS) == rclone.ALLOWED
     global_help = raw("help", "flags").stdout
     through, unknown = {}, {}
-    for cmd, base in BASE.items():
+    for cmd, base in lines.items():
         own = raw(*cmd.split(), "--help").stdout
         listed = {m[1]: m[0] for m in FLAG_LINE.findall(global_help + "\n" + own)}
         assert refused(base) is None, cmd
@@ -321,6 +359,26 @@ def planted(tmp_path):
     (d / "list").write_text("a.txt\n")
     (d / "empty.conf").write_text("")
     return d
+
+
+@needs_rclone
+def test_rclone_deletes_only_the_files_of_the_list(planted):
+    """What the allowlist rests on: a line is a literal name, a folder's name is no file, and the limit stops it."""
+    d, top = planted, planted / "dst"
+    for name in ("[k].txt", "k.txt", "sub/x"):
+        (top / name).parent.mkdir(exist_ok=True)
+        (top / name).write_text("x")
+
+    def delete(text: str, most: int) -> set[str]:
+        (d / "list").write_text(text)
+        raw("delete", str(top), f"--files-from-raw={d / 'list'}", f"--max-delete={most}", "--drive-use-trash=true",
+            "--config", str(d / "empty.conf"))
+        return {str(p.relative_to(top)) for p in top.rglob("*") if p.is_file()}
+
+    every = {"a.txt", "only-on-remote.txt", "[k].txt", "k.txt", "sub/x"}
+    assert delete("sub\n", 1) == every
+    assert delete("[k].txt\n", 1) == every - {"[k].txt"}
+    assert len(delete("a.txt\nk.txt\n", 1)) == 3
 
 
 def dry(d: Path, *args):
