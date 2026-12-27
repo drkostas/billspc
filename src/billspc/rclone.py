@@ -15,8 +15,9 @@ What is allowed:
   lists and only inside `TWOWAY_DIR` (see `check_bisync`)
 - `dedupe` in the two modes that never choose between two different files (`list`, `skip`)
 - the account check's probe file: `touch` and `deletefile` of that one file, by its exact name
+- `delete` of a written list of files, into the remote's trash, with a limit no higher than the list is long
 
-Everything else is refused because it is not listed (`sync`, `move`, `delete`, `purge`,
+Everything else is refused because it is not listed (`sync`, `move`, `purge`,
 `rmdirs`, `cleanup`, `mount`, `serve`, `config show`, `config dump`, `config disconnect`, ...).
 The read only share of billspc.share is the one server billspc starts. It is not a line anybody
 types, so it is not in this list: that module builds it from checked values.
@@ -76,7 +77,7 @@ PROBE_PREFIX = ".billspc-account-check-"
 REPORT_DIR: Union[Path, Callable[[], Path], None] = None
 
 #: the subcommands rclone may be run with, as the words a command line starts with
-ALLOWED = {"version", "about", "lsjson", "check", "listremotes", "copy", "bisync", "touch", "deletefile", "dedupe",
+ALLOWED = {"version", "about", "lsjson", "check", "listremotes", "copy", "bisync", "touch", "deletefile", "delete", "dedupe",
            "config create", "config delete", "config reconnect", "config redacted",
            "config encryption set", "config encryption check"}
 #: flags refused wherever they appear, as `--flag` or `--flag=value`
@@ -133,6 +134,8 @@ TRUE = ("1", "t", "T", "TRUE", "true", "True")
 #: Matched case and all, as rclone matches them (a key in another case is saved and read by no backend)
 NEVER_KEYS = ("token", "auth_url", "token_url", "root_folder_id", "service_account_file",
               "service_account_credentials", "impersonate", "team_drive")
+#: the flags `delete` must carry, each once and with its `=`: the list of files, the most it may delete, and the trash
+DELETE_REQUIRED = ("--files-from-raw", "--max-delete", "--drive-use-trash")
 #: values shown as XXX in a result's `args`
 SECRET_KEYS = ("client_secret", "client_id", "token")
 #: the only long flags a copy may carry: its list, the two flags that keep it off newer content on
@@ -155,6 +158,8 @@ COPY_VALUED = ("--files-from", "--files-from-raw", "--log-level", "--stats", "--
 #: the long flags each command may carry
 FLAGS = {
     "version": (), "listremotes": (), "touch": (), "deletefile": (),
+    "delete": DELETE_REQUIRED + ("--dry-run", "--drive-skip-gdocs", "--drive-skip-shortcuts", "--use-json-log", "--log-level",
+                                 "--verbose", "--checkers", "--tpslimit"),
     "about": ("--json",),
     "lsjson": ("--files-only", "--recursive", "--files-from-raw", "--no-traverse", "--stat",
                "--metadata", "--drive-skip-gdocs", "--drive-skip-shortcuts"),
@@ -262,7 +267,8 @@ def check(args: list[str]) -> None:
     rest = args[len(head.split()):]
     words = [a for a in rest if not a.startswith("-")]
     verbose = 0
-    never = tuple(f for f in NEVER_FLAGS if head != "bisync" or f not in BISYNC_ALLOWS)
+    allows = {"bisync": BISYNC_ALLOWS, "delete": ("--max-delete",)}.get(head, ())
+    never = tuple(f for f in NEVER_FLAGS if f not in allows)
     for i, a in enumerate(rest):
         flag = a.split("=", 1)[0]
         if flag in never or flag.startswith("--dump"):
@@ -340,6 +346,8 @@ def check(args: list[str]) -> None:
                                           for a in rest):
             raise Refused("rclone dedupe --dedupe-mode=skip runs only with --drive-use-trash=true: an exact "
                           "duplicate goes to Drive's trash, never past it")
+    if head == "delete":
+        check_delete(rest, words)
     if head == "config create":
         for w in words[2:]:
             key, _, value = w.partition("=")
@@ -350,6 +358,43 @@ def check(args: list[str]) -> None:
         check_bisync(rest, words)
     if head == "copy" and not any(a.startswith("--files-from") for a in rest):
         raise Refused("rclone copy runs only with --files-from, so it copies a listed set")
+
+
+def check_delete(rest: list[str], words: list[str]) -> None:
+    """Raise Refused unless a `delete` moves exactly the files of a written list to the remote's trash.
+
+    Without a list, `rclone delete` empties the whole path it is given. So the list is a must, it lies in REPORT_DIR,
+    each line names one file under the path, and --max-delete is at most the number of its lines. An empty list deletes
+    nothing in rclone 1.75.2, and it is refused here all the same, because a list that somebody forgot to fill is a
+    fault and not a wish."""
+    if any(a.startswith("--") and "=" not in a and a in DELETE_REQUIRED + ("--log-level", "--checkers", "--tpslimit")
+           for a in rest):
+        raise Refused("rclone delete takes each value with its `=`, so no value reads as a path")
+    given = {f: [a.split("=", 1)[1] for a in rest if a.split("=", 1)[0] == f] for f in DELETE_REQUIRED}
+    if any(len(v) != 1 for v in given.values()):
+        raise Refused(f"rclone delete runs only with one of each of {', '.join(DELETE_REQUIRED)}: without a list it "
+                      "empties the whole path")
+    if len(words) != 1 or _remote_word(words[0]) is None:
+        raise Refused(f"rclone delete works on one remote path: {' '.join(words)[:80] or 'no path'}")
+    name = given["--files-from-raw"][0]
+    if not _in_reports(name):
+        raise Refused(f"rclone delete reads its list only from inside REPORT_DIR, never from {name[:60] or 'no path'}")
+    try:
+        lines = Path(name).read_bytes().decode("utf-8").split("\n")
+    except (OSError, ValueError) as e:
+        raise Refused(f"rclone delete cannot read its list: {type(e).__name__}") from None
+    files = lines[:-1] if lines and not lines[-1] else lines
+    if not files:
+        raise Refused("rclone delete got an empty list")
+    wrong = next((f for f in files if not f.strip() or f.startswith("/") or f.endswith(("/", "\r"))
+                  or any(part in ("", ".", "..") for part in f.split("/"))), None)
+    if wrong is not None:
+        raise Refused(f"rclone delete: a line of its list does not name one file under the path: {wrong[:80]!r}")
+    if len(set(files)) != len(files):
+        raise Refused("rclone delete: its list names a file twice")
+    most = given["--max-delete"][0]
+    if not re.fullmatch(r"[1-9][0-9]*", most) or int(most) > len(files):
+        raise Refused(f"rclone delete: --max-delete={most[:20]} is not a number up to the {len(files)} files of its list")
 
 
 _GO_DURATION = re.compile(r"(\d+)(h|m|s)")

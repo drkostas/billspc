@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- The allowlist lets `rclone delete` run for a written list of files. The list must lie in `REPORT_DIR` and name single files, `--max-delete` can be no higher than the list is long, and the files go to Drive's trash. Without all three the command is refused, because `delete` without a list empties the whole path
+
 - The README says how to keep a folder on the remote alone, and to read the lists of the last run before it is removed here
 - An ignore pattern with a leading `/` means the top of the synced folder, as in a `.gitignore`. Before this it matched nothing, in billspc and in rclone, so a folder left out that way was still synced, and when it was then removed on one side the next two-way run deleted it on the other (up to the limit on deletes). A pattern of slashes alone is refused
 
